@@ -5,11 +5,14 @@
  *   Story Box/library.json          which stories exist, their chapters and covers, which figure plays what
  *   Story Box/stories/<story id>/   the MP3 chapters and cover picture of each story
  *   Story Box/firmware/             box software updates uploaded from the Studio
+ *   Story Box/family/               recordings family sent, until they are made into a story or deleted
  *
- * Two kinds of callers, each with its own secret key:
+ * Three kinds of callers, each with its own secret key:
  *   - the Studio page (STUDIO_KEY): create stories, upload chapters and covers, assign figures
  *   - the Story Box itself (BOX_KEY): read the list of stories, download files, report what it has seen
+ *   - the family recording page (FAMILY_KEY, made by the Studio): hand in a new recording
  * The box key can only read story files; it can't change anything except the box's own status.
+ * The family key can only add a recording. It can't list, play, change or delete anything.
  *
  * One-time setup: run setup() from the editor, then Deploy > New deployment > Web app,
  * "Execute as: Me", "Who has access: Anyone". See SETUP.md.
@@ -17,6 +20,11 @@
 
 const P = PropertiesService.getScriptProperties();
 const CHUNK = 2 * 1024 * 1024;  // upload piece size (Drive needs multiples of 256 KB)
+
+// Limits for the family link, in case it ever ends up in the wrong hands.
+const FAMILY_MAX_SIZE = 25 * 1024 * 1024;  // one recording
+const FAMILY_MAX_WAITING = 60;             // recordings waiting in the Studio
+const FAMILY_MAX_PER_DAY = 60;             // uploads started per day, by everyone together
 
 // ---------------------------------------------------------------- setup
 
@@ -59,6 +67,8 @@ function doPost(e) {
     return json_({ error: 'bad request' });
   }
   try {
+    if (!req || !req.key) return json_({ error: 'bad key' });  // a key that isn't set up must never match
+    if (req.key === P.getProperty('FAMILY_KEY')) return json_(family_(req));
     if (req.key === P.getProperty('STUDIO_KEY')) return json_(studio_(req));
     if (req.key === P.getProperty('BOX_KEY') && req.action === 'report') return json_(report_(req));
     return json_({ error: 'bad key' });
@@ -72,9 +82,22 @@ function text_(s) { return ContentService.createTextOutput(s).setMimeType(Conten
 
 // ---------------------------------------------------------------- Drive helpers
 
+// Google Drive sometimes fails for a moment. Try 3 times before giving up with an error.
+function retry_(what, fn) {
+  let last;
+  for (let i = 0; i < 3; i++) {
+    if (i) Utilities.sleep(1000 * i);
+    try { return fn(); } catch (err) { last = err; }
+  }
+  throw new Error('Google Drive could not open ' + what + ' (' + last.message + ')');
+}
+
+// Once the folder and library exist, never replace them with new empty ones because of an error:
+// the box would see an empty list. If the folder was really deleted for good, delete the ROOT_ID and
+// LIB_ID script properties to start over.
 function root_() {
   const id = P.getProperty('ROOT_ID');
-  if (id) { try { return DriveApp.getFolderById(id); } catch (err) { /* deleted: make a new one */ } }
+  if (id) return retry_('the Story Box folder', function () { return DriveApp.getFolderById(id); });
   const f = DriveApp.createFolder('Story Box');
   P.setProperty('ROOT_ID', f.getId());
   return f;
@@ -94,11 +117,15 @@ function trash_(fileId) {
 
 // ---------------------------------------------------------------- library.json
 
-function emptyLib_() { return { stories: {}, figures: {}, box: { seen: {} } }; }
+function emptyLib_() { return { stories: {}, figures: {}, box: { seen: {} }, inbox: {} }; }
 
 function libFile_() {
   const id = P.getProperty('LIB_ID');
-  if (id) { try { const f = DriveApp.getFileById(id); if (!f.isTrashed()) return f; } catch (err) {} }
+  if (id) {
+    const f = retry_('library.json', function () { return DriveApp.getFileById(id); });
+    if (f.isTrashed()) throw new Error('library.json is in the Google Drive trash. Restore it there');
+    return f;
+  }
   const it = root_().getFilesByName('library.json');
   const f = it.hasNext() ? it.next() : root_().createFile('library.json', JSON.stringify(emptyLib_()), 'application/json');
   P.setProperty('LIB_ID', f.getId());
@@ -106,12 +133,15 @@ function libFile_() {
 }
 
 function lib_() {
-  const lib = JSON.parse(libFile_().getBlob().getDataAsString() || '{}');
+  const text = retry_('library.json', function () { return libFile_().getBlob().getDataAsString(); });
+  if (!text) throw new Error('library.json is empty. Restore an older version of it in Google Drive');
+  const lib = JSON.parse(text);
   const e = emptyLib_();
   lib.stories = lib.stories || e.stories;
   lib.figures = lib.figures || e.figures;
   lib.box = lib.box || e.box;
   lib.box.seen = lib.box.seen || {};
+  lib.inbox = lib.inbox || e.inbox;
   return lib;
 }
 
@@ -141,6 +171,13 @@ function story_(lib, sid) {
   return s;
 }
 
+function newStory_(lib) {
+  const sid = 's' + Date.now().toString(36);
+  storyFolder_(sid);
+  lib.stories[sid] = { title: '', chapters: [], coverId: null, coverSize: 0, created: Date.now() };
+  return sid;
+}
+
 // ---------------------------------------------------------------- Studio actions
 
 function studio_(req) {
@@ -148,12 +185,7 @@ function studio_(req) {
     case 'state': return state_();
 
     case 'saveStory': return change_(function (lib) {
-      let sid = req.sid;
-      if (!sid) {
-        sid = 's' + Date.now().toString(36);
-        storyFolder_(sid);
-        lib.stories[sid] = { title: '', chapters: [], coverId: null, coverSize: 0, created: Date.now() };
-      }
+      const sid = req.sid || newStory_(lib);
       const s = story_(lib, sid);
       s.title = String(req.title || 'Untitled story').slice(0, 80);
       s.updated = Date.now();
@@ -247,6 +279,43 @@ function studio_(req) {
       if (!ch) throw new Error('Chapter not found');
       return { b64: Utilities.base64Encode(DriveApp.getFileById(ch.id).getBlob().getBytes()) };
     }
+
+    // The key inside the family recording link. renew: true makes a new one, so old links stop working.
+    case 'familyLink': {
+      if (req.renew || !P.getProperty('FAMILY_KEY')) {
+        P.setProperty('FAMILY_KEY', Utilities.getUuid().replace(/-/g, ''));
+      }
+      return { key: P.getProperty('FAMILY_KEY') };
+    }
+
+    case 'inboxGet': {
+      const rec = recording_(lib_(), req.id);
+      return { mime: rec.mime, b64: Utilities.base64Encode(DriveApp.getFileById(rec.fileId).getBlob().getBytes()) };
+    }
+
+    // Turn a family recording into a new story, or into the next chapter of story req.sid.
+    // req.fileId is the Studio's MP3 version, for a recording that didn't arrive as MP3.
+    case 'inboxAccept': return change_(function (lib) {
+      const rec = recording_(lib, req.id);
+      if (!req.fileId && rec.mime !== 'audio/mpeg') throw new Error('This recording must be made into an MP3 first');
+      if (req.sid) story_(lib, req.sid);
+      const file = DriveApp.getFileById(req.fileId || rec.fileId);
+      const sid = req.sid || newStory_(lib);
+      const s = lib.stories[sid];
+      if (!req.sid) s.title = rec.title || 'A story from ' + rec.who;
+      file.moveTo(storyFolder_(sid));
+      s.chapters.push({ id: file.getId(), size: file.getSize(), secs: Math.round(Number(req.secs) || rec.secs) });
+      s.updated = Date.now();
+      if (req.fileId) trash_(rec.fileId);
+      delete lib.inbox[req.id];
+      return { sid: sid, title: s.title };
+    });
+
+    case 'inboxDelete': return change_(function (lib) {
+      trash_(recording_(lib, req.id).fileId);
+      delete lib.inbox[req.id];
+      return { ok: true };
+    });
   }
   throw new Error('Unknown action: ' + req.action);
 }
@@ -265,7 +334,11 @@ function state_() {
     const f = lib.figures[uid];
     return { uid: uid, name: f.name, storyId: f.storyId };
   }).sort(function (a, b) { return a.name.localeCompare(b.name); });
-  return { stories: stories, figures: figures, box: lib.box, firmware: lib.firmware || null };
+  const inbox = Object.keys(lib.inbox).map(function (id) {
+    const r = lib.inbox[id];
+    return { id: id, who: r.who, title: r.title, secs: r.secs, at: r.at };
+  }).sort(function (a, b) { return b.at - a.at; });
+  return { stories: stories, figures: figures, box: lib.box, firmware: lib.firmware || null, inbox: inbox };
 }
 
 // Big files go to Drive in pieces ("resumable upload"), so phones on slow connections
@@ -277,6 +350,11 @@ function uploadBegin_(req) {
     mime = 'application/octet-stream';
     folderId = sub_(root_(), 'firmware').getId();
     description = 'Story Box firmware';
+  } else if (req.kind === 'family') {  // the Studio's MP3 version of a family recording
+    name = 'family-' + Date.now() + '.mp3';
+    mime = 'audio/mpeg';
+    folderId = sub_(root_(), 'family').getId();
+    description = 'Family recording';
   } else {
     const s = story_(lib_(), req.sid);
     const isCover = req.kind === 'cover';
@@ -285,13 +363,17 @@ function uploadBegin_(req) {
     folderId = storyFolder_(req.sid).getId();
     description = s.title;
   }
+  return { url: driveBegin_(name, mime, folderId, description, req.size), chunk: CHUNK };
+}
+
+function driveBegin_(name, mime, folderId, description, size) {
   const r = UrlFetchApp.fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id', {
     method: 'post',
     contentType: 'application/json; charset=UTF-8',
     headers: {
       Authorization: 'Bearer ' + ScriptApp.getOAuthToken(),
       'X-Upload-Content-Type': mime,
-      'X-Upload-Content-Length': String(req.size)
+      'X-Upload-Content-Length': String(size)
     },
     payload: JSON.stringify({ name: name, parents: [folderId], description: description }),
     muteHttpExceptions: true
@@ -299,7 +381,7 @@ function uploadBegin_(req) {
   const h = r.getAllHeaders();
   const url = h.Location || h.location;
   if (r.getResponseCode() !== 200 || !url) throw new Error('Drive would not start the upload (' + r.getResponseCode() + ')');
-  return { url: url, chunk: CHUNK };
+  return url;
 }
 
 function uploadChunk_(req) {
@@ -307,18 +389,106 @@ function uploadChunk_(req) {
   const bytes = Utilities.base64Decode(req.b64);
   const start = Number(req.start), total = Number(req.total);
   const end = start + bytes.length - 1;
-  const r = UrlFetchApp.fetch(req.url, {
-    method: 'put',
-    contentType: 'application/octet-stream',
-    headers: { 'Content-Range': 'bytes ' + start + '-' + end + '/' + total },
-    payload: bytes,
-    followRedirects: false,   // Drive answers 308 "keep going", which is not a real redirect
-    muteHttpExceptions: true
-  });
+  const r = drivePut_(req.url, 'bytes ' + start + '-' + end + '/' + total, bytes);
   const code = r.getResponseCode();
   if (code === 308) return { done: false };
   if (code === 200 || code === 201) return { done: true, fileId: JSON.parse(r.getContentText()).id };
   throw new Error('Upload failed (' + code + '): ' + r.getContentText().slice(0, 200));
+}
+
+function drivePut_(url, range, payload) {
+  return UrlFetchApp.fetch(url, {
+    method: 'put',
+    contentType: 'application/octet-stream',
+    headers: { 'Content-Range': range },
+    payload: payload,
+    followRedirects: false,   // Drive answers 308 "keep going", which is not a real redirect
+    muteHttpExceptions: true
+  });
+}
+
+// ---------------------------------------------------------------- Family recordings
+
+function recording_(lib, id) {
+  const rec = Object.prototype.hasOwnProperty.call(lib.inbox, id) && lib.inbox[id];
+  if (!rec) throw new Error('Recording not found. It may already be in a story');
+  return rec;
+}
+
+function line_(v, max) { return String(v || '').replace(/\s+/g, ' ').trim().slice(0, max); }
+
+// Everything the family key can do. Nothing here tells the caller about stories, figures,
+// other recordings, or even where the file is stored.
+function family_(req) {
+  if (req.action === 'familyHello') return { ok: true };
+  if (req.action === 'familyBegin') return familyBegin_(req);
+  if (req.action === 'familyChunk') return familyChunk_(req);
+  return { error: 'not allowed' };
+}
+
+function familyBegin_(req) {
+  const size = Number(req.size);
+  const mime = String(req.mime || '').split(';')[0].toLowerCase();
+  if (!(size > 0) || size % 1) throw new Error('bad request');
+  if (size > FAMILY_MAX_SIZE) throw new Error('too big');
+  if (!/^(audio|video)\/[a-z0-9.+-]+$/.test(mime)) throw new Error('not a sound file');
+  if (Object.keys(lib_().inbox).length >= FAMILY_MAX_WAITING) throw new Error('full');
+
+  const today = new Date().toISOString().slice(0, 10);
+  const count = String(P.getProperty('FAMILY_COUNT') || '').split(' ');  // "2026-12-25 7"
+  const used = count[0] === today ? Number(count[1]) : 0;
+  if (used >= FAMILY_MAX_PER_DAY) throw new Error('full');
+  P.setProperty('FAMILY_COUNT', today + ' ' + (used + 1));
+
+  const who = line_(req.who, 40) || 'Family', title = line_(req.title, 80);
+  const url = driveBegin_('From ' + who + (title ? ' - ' + title : '') + ' ' + today, mime,
+    sub_(root_(), 'family').getId(), 'Family recording', size);
+  // The page gets only a ticket number. The real upload address stays here.
+  const ticket = 'r' + Utilities.getUuid().replace(/-/g, '');
+  saveTicket_(ticket, { url: url, size: size, mime: mime, who: who, title: title,
+    secs: Math.max(0, Math.min(Math.round(Number(req.secs) || 0), 24 * 3600)) });
+  return { ticket: ticket, chunk: CHUNK };
+}
+
+function saveTicket_(ticket, t) { CacheService.getScriptCache().put(ticket, JSON.stringify(t), 21600); }
+
+// Takes one piece and answers {next: where the next piece starts} or {done: true}.
+// Safe to repeat: if an answer gets lost on a bad connection, the page just sends the piece again.
+function familyChunk_(req) {
+  const ticket = String(req.ticket || '');
+  const saved = /^r[0-9a-f]{32}$/.test(ticket) && CacheService.getScriptCache().get(ticket);
+  if (!saved) throw new Error('expired');
+  const t = JSON.parse(saved);
+  if (t.done) return { done: true };
+
+  if (!t.fileId) {
+    const start = Number(req.start);
+    const bytes = Utilities.base64Decode(String(req.b64 || ''));
+    if (!(start >= 0) || start % CHUNK || bytes.length !== Math.min(CHUNK, t.size - start)) throw new Error('bad request');
+    let r = drivePut_(t.url, 'bytes ' + start + '-' + (start + bytes.length - 1) + '/' + t.size, bytes);
+    let next = start + bytes.length;
+    if ([200, 201, 308].indexOf(r.getResponseCode()) < 0) {
+      // Drive didn't like that piece, perhaps because it already has it. Ask how far it got.
+      r = drivePut_(t.url, 'bytes */' + t.size, '');
+      next = 0;
+    }
+    const code = r.getResponseCode();
+    if (code === 308) {
+      const h = r.getAllHeaders();
+      const m = /-(\d+)$/.exec(h.Range || h.range || '');
+      if (m) next = Number(m[1]) + 1;
+      return { next: Math.floor(next / CHUNK) * CHUNK };
+    }
+    if (code !== 200 && code !== 201) throw new Error('upload failed');
+    t.fileId = JSON.parse(r.getContentText()).id;
+    saveTicket_(ticket, t);
+  }
+  change_(function (lib) {
+    lib.inbox[ticket] = { who: t.who, title: t.title, secs: t.secs, mime: t.mime, fileId: t.fileId, at: Date.now() };
+  });
+  t.done = true;
+  saveTicket_(ticket, t);
+  return { done: true };
 }
 
 // ---------------------------------------------------------------- Box actions
@@ -381,3 +551,4 @@ function report_(req) {
     return { ok: true };
   });
 }
+

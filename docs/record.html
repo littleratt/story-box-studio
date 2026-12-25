@@ -1,0 +1,418 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Record a story</title>
+<meta name="description" content="Record a story for the Story Box, right on your phone.">
+<meta name="robots" content="noindex">
+<meta name="referrer" content="no-referrer">
+<meta name="theme-color" content="#efe8fa">
+<script async src="https://cdnjs.cloudflare.com/ajax/libs/lamejs/1.2.1/lame.min.js"></script>
+<style>
+  /* The page is drawn as the Story Box itself: owl and clouds on a green lid, pink body, purple screen frame. */
+  :root {
+    color-scheme: light;
+    --sky: #efe8fa; --pink: #f6cfdc; --green: #5bb06d; --green-dark: #2b6b3b;
+    --purple: #8a66c0; --plum: #4b2f7f; --ink: #35234f; --paper: #fffafc; --rec: #c2304a; --line: #d9b3c4;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100vh; min-height: 100dvh; background: var(--sky); color: var(--ink);
+         font: 19px/1.45 ui-rounded, "SF Pro Rounded", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+         padding: max(12px, env(safe-area-inset-top)) 14px max(20px, env(safe-area-inset-bottom)); }
+  main { max-width: 440px; margin: 0 auto; }
+  .top { display: block; width: 100%; height: auto; margin-bottom: -1px; }
+  .body { background: var(--pink); margin: 0 4.5%; padding: 14px 18px 24px; border-radius: 0 0 26px 26px;
+          border-bottom: 12px solid var(--green); text-align: center; }
+  h1 { font-size: 28px; line-height: 1.2; margin: 4px 0 6px; text-wrap: balance; }
+  h1:focus { outline: none; }
+  p { margin: 0 0 14px; }
+  .frame { background: var(--paper); border: 9px solid var(--purple); border-radius: 30px; padding: 20px 16px; margin: 16px 0; }
+  button { font: inherit; font-weight: 700; min-height: 54px; padding: 12px 18px; border-radius: 16px; cursor: pointer;
+           border: 2px solid var(--plum); background: var(--paper); color: var(--plum); }
+  button.main { background: var(--plum); color: #fff; width: 100%; font-size: 21px; min-height: 64px; }
+  button.quiet { background: none; border: none; text-decoration: underline; font-weight: 600; min-height: 48px; }
+  button:focus-visible, input:focus-visible { outline: 3px solid var(--plum); outline-offset: 3px; }
+  .round { width: 168px; height: 168px; border-radius: 50%; border: none; background: var(--rec); color: #fff; font-size: 23px;
+           display: inline-flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; }
+  .round svg { width: 54px; height: 54px; }
+  .round:active { transform: scale(.97); }
+  .timer { font-size: 52px; font-weight: 800; line-height: 1.1; font-variant-numeric: tabular-nums; }
+  .state { font-weight: 700; color: var(--rec); }
+  .meter, .progress { height: 14px; border-radius: 99px; background: #eadcf5; overflow: hidden; margin: 14px 0 4px; }
+  .meter div, .progress div { height: 100%; width: 0; background: var(--green); }
+  .pair { display: flex; gap: 10px; }
+  .pair button { flex: 1; }
+  label { display: block; text-align: left; font-weight: 700; margin: 14px 0 6px; }
+  label span { font-weight: 400; }
+  input[type=text] { font: inherit; width: 100%; padding: 13px 14px; border-radius: 14px; border: 2px solid var(--line);
+                     background: var(--paper); color: var(--ink); }
+  audio { width: 100%; display: block; }
+  .stack { display: grid; gap: 10px; margin-top: 18px; }
+  .problem { background: var(--paper); border-left: 6px solid var(--rec); border-radius: 10px; padding: 12px 14px; text-align: left; margin: 14px 0; }
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <svg class="top" viewBox="0 0 440 190" aria-hidden="true">
+    <g fill="#8a66c0">
+      <circle cx="58" cy="128" r="22"/><circle cx="92" cy="112" r="32"/><circle cx="124" cy="130" r="20"/>
+      <circle cx="318" cy="130" r="20"/><circle cx="350" cy="112" r="32"/><circle cx="384" cy="128" r="22"/>
+      <path d="M176 22 186 6h14l8 14zM232 20l8-14h14l10 16z"/>
+      <path d="M168 60a52 48 0 0 1 104 0v84H168z"/>
+    </g>
+    <g fill="#efe8fa"><circle cx="198" cy="64" r="18"/><circle cx="242" cy="64" r="18"/></g>
+    <g fill="#35234f"><circle cx="200" cy="65" r="8"/><circle cx="240" cy="65" r="8"/></g>
+    <path d="M213 78h14l-7 12z" fill="#f6cfdc"/>
+    <g fill="#6f4da6"><rect x="192" y="104" width="14" height="6" rx="3"/><rect x="213" y="104" width="14" height="6" rx="3"/><rect x="234" y="104" width="14" height="6" rx="3"/><rect x="202" y="116" width="14" height="6" rx="3"/><rect x="224" y="116" width="14" height="6" rx="3"/></g>
+    <rect x="19.8" y="172" width="400.4" height="18" fill="#f6cfdc"/>
+    <path d="M6 152a12 12 0 0 1 12-12h404a12 12 0 0 1 12 12v24q-19 14-38 0-22 14-44 0-22 14-44 0-22 14-44 0-22 14-44 0-22 14-44 0-22 14-44 0-22 14-44 0-22 14-44 0-19 14-38 0z" fill="#5bb06d"/>
+  </svg>
+  <div class="body" id="app"></div>
+</main>
+
+<script>
+"use strict";
+// Family recording page. It can only hand in a recording: the key in the link opens nothing else.
+// The link looks like  record.html#d=<web app ID>&k=<FAMILY_KEY>&n=<name>
+
+const MAX_SECS = 20 * 60;               // recording stops by itself here
+const CONVERT_SECS = 10 * 60;           // longer ones are sent as recorded: converting them can overload an older phone
+const MAX_BYTES = 25 * 1024 * 1024;     // same limit as Code.gs
+
+const link = new URLSearchParams(location.hash.slice(1));
+const apiUrl = link.get('d') ? 'https://script.google.com/macros/s/' + encodeURIComponent(link.get('d')) + '/exec' : link.get('api') || '';
+const linkOk = /^https:\/\/script\.google\.com\//.test(apiUrl) && !!link.get('k');
+let who = (link.get('n') || '').trim().slice(0, 40);
+const askName = !who;
+
+// ============================================================ helpers
+const app = document.getElementById('app');
+function el(tag, attrs = {}, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === 'class') e.className = v;
+    else if (k.startsWith('on')) e.addEventListener(k.slice(2), v);
+    else if (v !== false && v != null) e.setAttribute(k, v);
+  }
+  for (const kid of kids.flat()) if (kid != null && kid !== false) e.append(kid.nodeType ? kid : String(kid));
+  return e;
+}
+function show(title, ...kids) {
+  const h = el('h1', { tabindex: -1 }, title);
+  app.replaceChildren(h, ...kids.flat().filter(Boolean));
+  window.scrollTo(0, 0);
+  h.focus({ preventScroll: true });
+}
+const problem = (text) => el('div', { class: 'problem', role: 'alert' }, text);
+const mmss = (s) => Math.floor(s / 60) + ':' + String(Math.floor(s % 60)).padStart(2, '0');
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+function micIcon() {
+  const t = document.createElement('template');
+  t.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="9" y="2.5" width="6" height="12" rx="3" fill="currentColor"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3.5"/></svg>';
+  return t.content.firstChild;
+}
+
+let unsent = false;  // warn before the page is closed with a recording that hasn't been sent
+window.addEventListener('beforeunload', (e) => { if (unsent) { e.preventDefault(); e.returnValue = ''; } });
+
+// ============================================================ 1. start
+function showStart(message) {
+  unsent = false;
+  const canRecord = !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia && window.MediaRecorder);
+  const file = el('input', { type: 'file', accept: 'audio/*,video/*', class: 'hidden', onchange: () => file.files[0] && useFile(file.files[0]) });
+  const pick = el('button', { class: canRecord ? 'quiet' : 'main', onclick: () => file.click() },
+    canRecord ? 'I already have a recording' : 'Choose a recording');
+  if (!canRecord) {
+    show(who ? 'Hi ' + who + '!' : 'Hello!',
+      problem('This app can\'t record. Open the link in ' + (/iPhone|iPad/.test(navigator.userAgent) ? 'Safari' : 'Chrome') + ' instead: copy it, then paste it at the top of the browser.'),
+      el('div', { class: 'stack' }, copyButton()),
+      el('p', { style: 'margin-top:18px' }, 'Or send a recording you already have.'), pick, file);
+    return;
+  }
+  show(who ? 'Hi ' + who + '!' : 'Hello!',
+    el('p', {}, 'Read or tell a story, and the kids can play it on their Story Box.'),
+    message ? problem(message) : null,
+    el('div', { class: 'frame' }, el('button', { class: 'round', onclick: startRecording }, micIcon(), 'Record')),
+    el('p', {}, 'Find a quiet spot. If your phone asks to use the microphone, tap Allow.'),
+    pick, file);
+}
+
+function copyButton() {
+  const b = el('button', { class: 'main', onclick: async () => {
+    try { await navigator.clipboard.writeText(location.href); b.textContent = 'Copied'; }
+    catch (e) { window.prompt('Copy this link:', location.href); }
+  } }, 'Copy the link');
+  return b;
+}
+
+// ============================================================ 2. record
+let starting = false;
+async function startRecording() {
+  if (starting) return;
+  starting = true;
+  let stream;
+  const Ctx = window.AudioContext || window.webkitAudioContext;
+  const actx = new Ctx();  // made during the tap, or iPhones keep it silent
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: false, noiseSuppression: true, autoGainControl: false, channelCount: 1 },
+    });
+  } catch (e) {
+    actx.close();
+    return showStart(e.name === 'NotFoundError' ? 'No microphone was found on this device.'
+      : e.name === 'NotAllowedError' ? 'The microphone is turned off for this page. Tap Record and choose Allow. If your phone doesn\'t ask, close this page and open the link again.'
+      : 'The microphone didn\'t start. If you are on a call, or another app is using it, close that and try again.');
+  } finally { starting = false; }
+
+  const chunks = [];
+  const rec = new MediaRecorder(stream, { audioBitsPerSecond: 96000 });
+  const track = stream.getAudioTracks()[0];
+  let secs = 0, last = performance.now(), loudest = 0, lock = null, finished = false;
+
+  const timer = el('div', { class: 'timer' }, '0:00');
+  const state = el('div', { class: 'state', role: 'status' }, 'Recording');
+  const bar = el('div');
+  const pauseBtn = el('button', { onclick: () => (rec.state === 'paused' ? resume() : pause()) }, 'Pause');
+  const doneBtn = el('button', { onclick: () => finish() }, 'I\'m done');
+  doneBtn.className = 'main';
+  show('Go ahead, we\'re listening',
+    el('div', { class: 'frame' }, timer, state, el('div', { class: 'meter' }, bar)),
+    el('div', { class: 'stack' }, doneBtn, pauseBtn),
+    el('p', { style: 'margin:14px 0 0' }, 'Made a mistake? Just keep going, or start over when you\'re done.'));
+  unsent = true;
+
+  const analyser = actx.createAnalyser();
+  analyser.fftSize = 2048;
+  actx.createMediaStreamSource(stream).connect(analyser);
+  const buf = new Uint8Array(analyser.fftSize);
+  const ticker = setInterval(() => {
+    const now = performance.now();
+    if (rec.state === 'recording') {
+      secs += (now - last) / 1000;
+      analyser.getByteTimeDomainData(buf);
+      let peak = 0;
+      for (const v of buf) peak = Math.max(peak, Math.abs(v - 128) / 128);
+      loudest = Math.max(loudest, peak);
+      bar.style.width = Math.min(100, peak * 160) + '%';
+      timer.textContent = mmss(secs);
+      state.textContent = secs > 5 && loudest < 0.012 ? 'We can\'t hear you. Is something covering the microphone?'
+        : secs > MAX_SECS - 60 ? 'Less than a minute left' : 'Recording';
+      if (secs >= MAX_SECS) finish();
+    } else bar.style.width = '0';
+    last = now;
+  }, 100);
+
+  // Keep the screen on: a phone that goes to sleep stops recording.
+  const keepAwake = async () => {
+    try { lock = await navigator.wakeLock.request('screen'); if (finished) lock.release(); } catch (e) { /* not supported */ }
+  };
+  function pause() {
+    if (rec.state !== 'recording') return;
+    rec.pause(); pauseBtn.textContent = 'Keep recording'; state.textContent = 'Paused';
+  }
+  function resume() {
+    if (rec.state !== 'paused') return;
+    if (actx.state !== 'running') actx.resume().catch(() => {});
+    rec.resume(); pauseBtn.textContent = 'Pause'; state.textContent = 'Recording';
+  }
+  // A phone call or another app takes the microphone away, so pause instead of recording silence.
+  const onHide = () => { if (document.hidden) pause(); else keepAwake(); };
+  document.addEventListener('visibilitychange', onHide);
+  track.addEventListener('mute', pause);
+
+  function finish() { if (rec.state !== 'inactive') rec.stop(); }
+  rec.ondataavailable = (e) => { if (e.data.size) chunks.push(e.data); };
+  rec.onstop = () => {  // also happens by itself if the phone takes the microphone away for good
+    finished = true;
+    clearInterval(ticker);
+    document.removeEventListener('visibilitychange', onHide);
+    stream.getTracks().forEach((t) => t.stop());
+    actx.close();
+    if (lock) lock.release().catch(() => {});
+    const type = rec.mimeType || (chunks[0] && chunks[0].type) || 'audio/mp4';
+    prepare(new Blob(chunks, { type }), secs);
+  };
+  rec.start(1000);
+  keepAwake();
+}
+
+// ============================================================ 3. get it ready
+async function useFile(f) {
+  if (f.type && !/^(audio|video)\//.test(f.type)) return showStart('That isn\'t a sound recording. Please choose another file.');
+  unsent = true;
+  prepare(f, await fileSecs(f));
+}
+function fileSecs(f) {
+  return new Promise((resolve) => {
+    const a = new Audio(), url = URL.createObjectURL(f);
+    const end = (v) => { clearTimeout(t); URL.revokeObjectURL(url); resolve(v); };
+    const t = setTimeout(() => end(0), 4000);
+    a.preload = 'metadata';
+    a.onloadedmetadata = () => end(isFinite(a.duration) ? a.duration : 0);
+    a.onerror = () => end(0);
+    a.src = url;
+  });
+}
+
+async function prepare(blob, secs) {
+  const bar = el('div');
+  show('Getting it ready…', el('div', { class: 'frame' }, el('div', { class: 'progress' }, bar)));
+  let result = null;
+  const small = secs ? secs <= CONVERT_SECS : blob.size < 8e6;
+  if (small && window.lamejs) {
+    try { result = await toMp3(blob, (f) => (bar.style.width = f * 100 + '%')); }
+    catch (e) {
+      if (e.silent) return showStart('We couldn\'t hear anything in that recording. Check the microphone isn\'t covered, then try again.');
+      console.warn('Sending it as recorded:', e);
+    }
+  }
+  if (!result) {
+    if (blob.size > MAX_BYTES) return showStart('That recording is too big to send. Please choose a shorter one, or record it here.');
+    const type = blob.type || ({ m4a: 'audio/mp4', mp3: 'audio/mpeg', wav: 'audio/wav', amr: 'audio/amr', '3gp': 'audio/3gpp', ogg: 'audio/ogg' })[(blob.name || '').split('.').pop().toLowerCase()] || 'audio/mp4';
+    // audio/mpeg tells the Studio "ready to use", so a file we couldn't check gets a different label.
+    result = { blob: new Blob([blob], { type: type === 'audio/mpeg' ? 'audio/mp3' : type }), secs };
+  }
+  showReview(result);
+}
+
+// Same recipe as the Studio's toMp3 (index.html): mono, 44.1 kHz, 64 kbps, silence trimmed, even loudness.
+async function toMp3(blob, onProgress) {
+  const RATE = 44100;
+  const ac = new (window.AudioContext || window.webkitAudioContext)();
+  let decoded;
+  try { decoded = await ac.decodeAudioData(await blob.arrayBuffer()); }
+  finally { ac.close(); }
+  const off = new OfflineAudioContext(1, Math.ceil(decoded.duration * RATE), RATE);
+  const src = off.createBufferSource();
+  src.buffer = decoded;
+  src.connect(off.destination);
+  src.start();
+  const data = (await off.startRendering()).getChannelData(0);
+
+  let peak = 0;
+  for (let i = 0; i < data.length; i++) { const v = Math.abs(data[i]); if (v > peak) peak = v; }
+  if (peak < 0.001) throw Object.assign(new Error('silent'), { silent: true });
+  const thr = peak * 0.04, pad = Math.round(0.3 * RATE);
+  let a = 0, b = data.length - 1;
+  while (a < b && Math.abs(data[a]) < thr) a++;
+  while (b > a && Math.abs(data[b]) < thr) b--;
+  a = Math.max(0, a - pad); b = Math.min(data.length - 1, b + pad);
+  const gain = Math.min(0.89 / peak, 10);
+
+  const enc = new lamejs.Mp3Encoder(1, RATE, 64);
+  const BLOCK = 1152 * 16, pcm = new Int16Array(BLOCK), parts = [];
+  for (let i = a, n = 0; i <= b; i += BLOCK, n++) {
+    const end = Math.min(i + BLOCK, b + 1);
+    for (let j = i; j < end; j++) {
+      const v = Math.max(-1, Math.min(1, data[j] * gain));
+      pcm[j - i] = v < 0 ? v * 32768 : v * 32767;
+    }
+    const out = enc.encodeBuffer(pcm.subarray(0, end - i));
+    if (out.length) parts.push(new Uint8Array(out));
+    if (n % 20 === 0) { onProgress((i - a) / (b - a + 1)); await wait(0); }
+  }
+  const tail = enc.flush();
+  if (tail.length) parts.push(new Uint8Array(tail));
+  return { blob: new Blob(parts, { type: 'audio/mpeg' }), secs: (b - a + 1) / RATE };
+}
+
+// ============================================================ 4. listen back and send
+let title = '';
+function showReview(result, message) {
+  const url = URL.createObjectURL(result.blob);
+  const nameIn = el('input', { type: 'text', id: 'who', maxlength: 40, autocomplete: 'name', value: who });
+  const titleIn = el('input', { type: 'text', id: 'title', maxlength: 80, value: title });
+  const note = el('div', { role: 'alert' });
+  let sure = false;
+  const again = el('button', { onclick: () => {
+    if (!sure) { sure = true; again.textContent = 'Erase it and start over?'; return; }
+    title = titleIn.value.trim();
+    showStart();
+  } }, 'Start over');
+  show('Have a listen',
+    message ? problem(message) : null,
+    el('div', { class: 'frame' }, el('audio', { controls: true, src: url })),
+    askName ? [el('label', { for: 'who' }, 'Your name'), nameIn] : null,
+    el('label', { for: 'title' }, 'Story name ', el('span', {}, '(if it has one)')), titleIn,
+    note,
+    el('div', { class: 'stack' },
+      el('button', { class: 'main', onclick: () => {
+        if (askName) who = nameIn.value.trim();
+        title = titleIn.value.trim();
+        if (!who) { note.replaceChildren(problem('Please add your name, so the kids know who it\'s from.')); nameIn.focus(); return; }
+        send(result);
+      } }, 'Send it'),
+      again,
+      message ? el('a', { href: url, download: 'my-story.' + (result.blob.type === 'audio/mpeg' ? 'mp3' : /mp4|m4a/.test(result.blob.type) ? 'm4a' : 'webm') }, 'Save a copy on this phone') : null));
+}
+
+async function api(action, data = {}) {
+  const res = await fetch(apiUrl, { method: 'POST', body: JSON.stringify(Object.assign({ key: link.get('k'), action }, data)) });
+  if (!res.ok) throw new Error('server');
+  const j = await res.json();
+  if (j.error) throw Object.assign(new Error(j.error), { answer: j.error });
+  return j;
+}
+function toB64(blob) {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(String(r.result).split(',')[1] || '');
+    r.onerror = () => reject(r.error);
+    r.readAsDataURL(blob);
+  });
+}
+
+async function send(result) {
+  const { blob, secs } = result;
+  const bar = el('div'), pct = el('div', { class: 'timer' }, '0%');
+  show('Sending your story…',
+    el('div', { class: 'frame' }, pct, el('div', { class: 'progress' }, bar)),
+    el('p', {}, 'Please keep this page open.'));
+  const progress = (f) => { bar.style.width = f * 100 + '%'; pct.textContent = Math.round(f * 100) + '%'; };
+  try {
+    let begin = null, start = 0, fails = 0;
+    for (;;) {
+      try {
+        if (!begin) { begin = await api('familyBegin', { who, title, secs, size: blob.size, mime: blob.type }); start = 0; }
+        const r = await api('familyChunk', { ticket: begin.ticket, start, b64: await toB64(blob.slice(start, start + begin.chunk)) });
+        if (r.done) break;
+        if (r.next > start) fails = 0; else if (++fails > 4) throw new Error('stuck');
+        start = r.next;
+        progress(start / blob.size);
+      } catch (e) {
+        if (/^(full|too big|bad key|not a sound file)$/.test(e.answer) || ++fails > 4) throw e;
+        if (e.answer === 'expired') begin = null;
+        await wait(1500 * fails);  // shaky connection: try again by itself
+      }
+    }
+  } catch (e) {
+    console.error(e);
+    return showReview(result,
+      e.answer === 'bad key' ? 'This link has been turned off. Save a copy of your story below, and ask for a new link.'
+      : e.answer === 'full' ? 'The Story Box mailbox is full right now. Save a copy of your story below, and try again tomorrow.'
+      : 'It didn\'t go through, but your story is still here. Check your internet connection, then tap "Send it" again.');
+  }
+  unsent = false;
+  title = '';
+  show('Thank you' + (who ? ', ' + who : '') + '!',
+    el('div', { class: 'frame' }, el('p', { style: 'margin:0;font-weight:700' }, 'Your story has been sent.')),
+    el('p', {}, 'You can close this page now.'),
+    el('button', { onclick: () => showStart() }, 'Record another story'));
+}
+
+// ============================================================ go
+if (!linkOk) {
+  show('This link isn\'t complete', el('p', {}, 'Part of it may have been cut off. Please go back to the message and tap the whole link, or ask for it to be sent again.'));
+} else {
+  showStart();
+  // Find out about a turned-off link now, not after someone has recorded a whole story.
+  api('familyHello').catch((e) => {
+    if (e.answer === 'bad key' && !unsent) show('This link has been turned off', el('p', {}, 'Please ask for a new one.'));
+  });
+}
+window.addEventListener('hashchange', () => location.reload());
+</script>
+</body>
+</html>

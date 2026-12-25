@@ -23,7 +23,7 @@ The Studio has two parts:
 
    Click **Deploy** and copy the **Web app URL** (it ends in `/exec`).
 
-Why "Anyone": the box can't sign in to Google. Every request still needs one of the two secret keys,
+Why "Anyone": the box can't sign in to Google. Every request still needs one of the secret keys,
 and the box's key can only *download* story files.
 
 **Later code changes:** use **Deploy → Manage deployments → ✏️ Edit → Version: New version → Deploy**,
@@ -41,9 +41,17 @@ https://littleratt.github.io/story-box-studio/#api=<Web app URL>&key=<STUDIO_KEY
 Open the setup link once on each phone or computer you use. It remembers the connection after that.
 Keep the link private: anyone who has it can change your stories.
 
+## Part 3: family recordings
+
+`docs/record.html` is a separate page where family record a story on their own phone. In the Studio, tap
+**Send a recording link**. The first time, this creates the FAMILY_KEY; there is nothing to set up in Apps Script
+beyond having the current `Code.gs` deployed. Recordings show up in the Studio under **From family**.
+
 ## Keys
 
 - **STUDIO_KEY**: for the Studio page. Lets someone change stories.
 - **BOX_KEY**: goes on the box's SD card (next firmware update). Only lets someone download story files.
-- If a key leaks: in Apps Script, open **Project Settings → Script properties**, delete it, and run `setup` again.
+- **FAMILY_KEY**: inside the family recording link. Only lets someone add a recording; it can't see, play or change anything.
+  If it leaks, tap **Turn off old links** in the Studio.
+- If another key leaks: in Apps Script, open **Project Settings → Script properties**, delete it, and run `setup` again.
   That creates a new one. Then update the setup link (or the SD card).

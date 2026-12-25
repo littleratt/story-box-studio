@@ -464,6 +464,16 @@ function showHome() {
 
   app.append(boxCard);
 
+  const inbox = S.inbox || [];
+  app.append(el('h2', {}, 'From family'));
+  if (!inbox.length) app.append(el('p', { class: 'muted' }, 'No new recordings. Send someone a link and they can record a story on their own phone.'));
+  for (const r of inbox) app.append(recordingCard(r));
+  app.append(el('div', { class: 'buttons' },
+    el('button', { class: inbox.length ? '' : 'primary', onclick: () => guard(async () => {
+      busy('Getting your link…');
+      const key = await familyKey(); done(); showFamilyLink(key);
+    }) }, '💌 Send a recording link')));
+
   app.append(el('h2', {}, 'Figures'));
   if (seen.length) {
     app.append(el('div', { class: 'card' },
@@ -506,6 +516,107 @@ function showHome() {
   app.append(el('div', { class: 'buttons', style: 'margin-top:30px' },
     el('button', { class: 'small', onclick: () => guard(async () => { busy('Refreshing…'); await refresh(); done(); showHome(); }) }, 'Refresh'),
     el('button', { class: 'small', onclick: () => showSetup() }, 'Connection settings')));
+}
+
+// ============================================================ recordings from family
+function recordingCard(r) {
+  const player = el('audio', { controls: true, class: 'hidden' });
+  const fetchAudio = async () => { const a = await api('inboxGet', { id: r.id }); return b64ToBlob(a.b64, a.mime); };
+  return el('div', { class: 'card notice' },
+    el('div', { class: 'title-ellipsis' }, r.title || 'A story from ' + r.who),
+    el('div', { class: 'muted' }, 'From ' + r.who + (r.secs ? ' · ' + mmss(r.secs) : '') + ' · ' + ago(r.at)),
+    player,
+    el('div', { class: 'buttons' },
+      el('button', { class: 'small', onclick: () => guard(async () => {
+        busy('Loading the recording…');
+        player.src = URL.createObjectURL(await fetchAudio());
+        player.classList.remove('hidden'); done();
+        player.play().catch(() => {});  // some browsers want a tap on the player itself
+      }) }, '▶ Listen'),
+      el('button', { class: 'small primary', onclick: () => guard(async () => {
+        const got = await acceptRecording(r, fetchAudio);
+        busy('Making a cover…', 1);
+        const fileId = await upload(got.sid, 'cover', await coverFromTitle(got.title), 'Making a cover');
+        await api('setCover', { sid: got.sid, fileId });
+        await refresh(); done();
+        showFigure({ uid: '', name: '', storyId: got.sid }, true);
+      }) }, '✨ Make a figure'),
+      S.stories.length ? el('button', { class: 'small', onclick: () => guard(async () => {
+        const sid = await pickStory(); if (!sid) return;
+        await acceptRecording(r, fetchAudio, sid);
+        await refresh(); done(); showStory(sid);
+      }) }, '+ Add to a story') : null,
+      el('button', { class: 'small danger', title: 'Delete', onclick: () => guard(async () => {
+        if (!await confirmBox('Delete this recording?', 'It goes to the Drive trash, so it can be recovered for 30 days.', 'Delete')) return;
+        busy('Deleting…'); await api('inboxDelete', { id: r.id }); await refresh(); done(); showHome();
+      }) }, '🗑')));
+}
+
+// Most recordings arrive as MP3 and only need moving. Long ones arrive as the phone recorded them.
+async function acceptRecording(r, fetchAudio, sid) {
+  busy('Getting the recording…');
+  const blob = await fetchAudio();
+  if (blob.type === 'audio/mpeg') return api('inboxAccept', { id: r.id, sid });
+  const mp3 = await toMp3(blob, (msg, f) => busy(msg, f));
+  const fileId = await upload(null, 'family', mp3.blob, 'Uploading');
+  busy('Saving…', 1);
+  return api('inboxAccept', { id: r.id, sid, fileId, secs: mp3.secs });
+}
+
+function pickStory() {
+  return new Promise((resolve) => {
+    const close = (v) => { ov.remove(); resolve(v); };
+    const sel = el('select', {}, S.stories.map((s) => el('option', { value: s.sid }, s.title || 'Untitled story')));
+    const ov = el('div', { class: 'overlay' }, el('div', { class: 'dialog' },
+      el('div', { style: 'font-weight:700;font-size:18px;margin-bottom:12px' }, 'Add as the next chapter of'),
+      sel,
+      el('div', { class: 'buttons', style: 'justify-content:center' },
+        el('button', { onclick: () => close(null) }, 'Cancel'),
+        el('button', { class: 'primary', onclick: () => close(sel.value) }, 'Add'))));
+    document.body.append(ov);
+  });
+}
+
+async function familyKey(renew) {
+  try { return (await api('familyLink', { renew: !!renew })).key; }
+  catch (e) {
+    if (/Unknown action/.test(e.message)) throw new Error('The back end needs its update first: paste the new Code.gs into Apps Script and deploy a new version.');
+    throw e;
+  }
+}
+
+function showFamilyLink(key) {
+  screen('Recording link', () => showHome());
+  const nameIn = el('input', { type: 'text', placeholder: 'e.g. Grandma Sue', maxlength: 40 });
+  const link = () => {
+    // The usual web app address is shortened to its ID, to keep the link short.
+    const m = /^https:\/\/script\.google\.com\/macros\/s\/([\w-]+)\/exec$/.exec(LS.get('sbApi'));
+    const h = new URLSearchParams(m ? { d: m[1], k: key } : { api: LS.get('sbApi'), k: key });
+    if (nameIn.value.trim()) h.set('n', nameIn.value.trim());
+    return new URL('record.html', location.href.split('#')[0]).href + '#' + h;
+  };
+  const text = () => 'Hi' + (nameIn.value.trim() ? ' ' + nameIn.value.trim() : '') +
+    '! Tap this link to record a story for the kids\' Story Box. You can do it right on your phone:';
+  const copied = el('p', { class: 'muted' });
+  app.append(
+    el('div', { class: 'card' },
+      el('p', { style: 'margin-top:0' }, 'Whoever opens this link can record and send a story. They can\'t see or change anything in your Studio.'),
+      el('label', {}, 'Who is it for? (optional)'), nameIn,
+      el('p', { class: 'muted' }, 'With a name, the page greets them and they don\'t have to type it.'),
+      el('div', { class: 'buttons' },
+        navigator.share ? el('button', { class: 'primary', onclick: () => navigator.share({ text: text(), url: link() }).catch(() => {}) }, '💌 Share link') : null,
+        el('button', { class: navigator.share ? '' : 'primary', onclick: () => guard(async () => {
+          await navigator.clipboard.writeText(text() + ' ' + link());
+          copied.textContent = 'Copied. Paste it into a text or email.';
+        }) }, '📋 Copy message'),
+        el('button', { onclick: () => window.open(link(), '_blank') }, 'Try it yourself')),
+      copied),
+    el('div', { class: 'buttons', style: 'margin-top:30px' },
+      el('button', { class: 'small danger', onclick: () => guard(async () => {
+        if (!await confirmBox('Turn off old links?', 'Every recording link you have sent so far stops working. You get a new link to send. Recordings you already have are kept.', 'Turn off')) return;
+        busy('Making a new link…');
+        const k = await familyKey(true); done(); showFamilyLink(k);
+      }) }, 'Turn off old links')));
 }
 
 function showStory(sid) {
