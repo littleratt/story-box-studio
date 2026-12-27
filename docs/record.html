@@ -9,6 +9,7 @@
 <meta name="referrer" content="no-referrer">
 <meta name="theme-color" content="#efe8fa">
 <script async src="https://cdnjs.cloudflare.com/ajax/libs/lamejs/1.2.1/lame.min.js"></script>
+<script async src="audio.js"></script>
 <style>
   /* The page is drawn as the Story Box itself: owl and clouds on a green lid, pink body, purple screen frame. */
   :root {
@@ -261,8 +262,8 @@ async function prepare(blob, secs) {
   show('Getting it ready…', el('div', { class: 'frame' }, el('div', { class: 'progress' }, bar)));
   let result = null;
   const small = secs ? secs <= CONVERT_SECS : blob.size < 8e6;
-  if (small && window.lamejs) {
-    try { result = await toMp3(blob, (f) => (bar.style.width = f * 100 + '%')); }
+  if (small && window.lamejs && window.toMp3) {  // from audio.js, the same recipe as the Studio
+    try { result = await toMp3(blob, (msg, f) => (bar.style.width = f * 100 + '%')); }
     catch (e) {
       if (e.silent) return showStart('We couldn\'t hear anything in that recording. Check the microphone isn\'t covered, then try again.');
       console.warn('Sending it as recorded:', e);
@@ -275,47 +276,6 @@ async function prepare(blob, secs) {
     result = { blob: new Blob([blob], { type: type === 'audio/mpeg' ? 'audio/mp3' : type }), secs };
   }
   showReview(result);
-}
-
-// Same recipe as the Studio's toMp3 (index.html): mono, 44.1 kHz, 64 kbps, silence trimmed, even loudness.
-async function toMp3(blob, onProgress) {
-  const RATE = 44100;
-  const ac = new (window.AudioContext || window.webkitAudioContext)();
-  let decoded;
-  try { decoded = await ac.decodeAudioData(await blob.arrayBuffer()); }
-  finally { ac.close(); }
-  const off = new OfflineAudioContext(1, Math.ceil(decoded.duration * RATE), RATE);
-  const src = off.createBufferSource();
-  src.buffer = decoded;
-  src.connect(off.destination);
-  src.start();
-  const data = (await off.startRendering()).getChannelData(0);
-
-  let peak = 0;
-  for (let i = 0; i < data.length; i++) { const v = Math.abs(data[i]); if (v > peak) peak = v; }
-  if (peak < 0.001) throw Object.assign(new Error('silent'), { silent: true });
-  const thr = peak * 0.04, pad = Math.round(0.3 * RATE);
-  let a = 0, b = data.length - 1;
-  while (a < b && Math.abs(data[a]) < thr) a++;
-  while (b > a && Math.abs(data[b]) < thr) b--;
-  a = Math.max(0, a - pad); b = Math.min(data.length - 1, b + pad);
-  const gain = Math.min(0.89 / peak, 10);
-
-  const enc = new lamejs.Mp3Encoder(1, RATE, 64);
-  const BLOCK = 1152 * 16, pcm = new Int16Array(BLOCK), parts = [];
-  for (let i = a, n = 0; i <= b; i += BLOCK, n++) {
-    const end = Math.min(i + BLOCK, b + 1);
-    for (let j = i; j < end; j++) {
-      const v = Math.max(-1, Math.min(1, data[j] * gain));
-      pcm[j - i] = v < 0 ? v * 32768 : v * 32767;
-    }
-    const out = enc.encodeBuffer(pcm.subarray(0, end - i));
-    if (out.length) parts.push(new Uint8Array(out));
-    if (n % 20 === 0) { onProgress((i - a) / (b - a + 1)); await wait(0); }
-  }
-  const tail = enc.flush();
-  if (tail.length) parts.push(new Uint8Array(tail));
-  return { blob: new Blob(parts, { type: 'audio/mpeg' }), secs: (b - a + 1) / RATE };
 }
 
 // ============================================================ 4. listen back and send
