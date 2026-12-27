@@ -839,7 +839,7 @@ function showBoxSettings() {
     app.append(el('p', {}, 'The back end needs its update first: paste the new Code.gs into Apps Script and deploy a new version.'));
     return;
   }
-  const now = Object.assign({ maxVolume: 255, startVolume: 0, autoOffMinutes: 10, dimAfterSeconds: 30, brightness: 160 }, S.settings || {});
+  const now = Object.assign({ maxVolume: 255, startVolume: 0, autoOffMinutes: 10, dimAfterSeconds: 30, brightness: 160, restartMinutes: 30 }, S.settings || {});
   const pick = (value, options) => {
     if (!options.some(([v]) => v === value)) options.push([value, 'As it is now (' + value + ')']);
     return el('select', {}, options.map(([v, t]) => el('option', { value: v, selected: v === value }, t)));
@@ -848,13 +848,16 @@ function showBoxSettings() {
   const start = pick(now.startVolume, [[0, 'Same as last time'], [255, 'As loud as allowed'], [192, '75%'], [128, '50%']]);
   const off = pick(now.autoOffMinutes, [[10, 'After 10 minutes'], [20, 'After 20 minutes'], [30, 'After 30 minutes'], [60, 'After 1 hour'], [0, 'Never']]);
   const dim = pick(now.dimAfterSeconds, [[15, 'After 15 seconds'], [30, 'After 30 seconds'], [60, 'After 1 minute'], [300, 'After 5 minutes'], [0, 'Never']]);
+  const over = pick(now.restartMinutes, [[10, 'After 10 minutes'], [30, 'After 30 minutes'], [60, 'After 1 hour'], [120, 'After 2 hours'], [720, 'After 12 hours'], [0, 'Never, always carry on']]);
   const bright = pick(now.brightness, [[60, 'Low'], [110, 'Medium'], [160, 'Normal'], [255, 'Bright']]);
-  const old = !(S.box && S.box.fw) || newerVersion('2.13', S.box.fw);
+  const old = !(S.box && S.box.fw) || newerVersion('2.14', S.box.fw);
   app.append(
     el('p', { class: 'muted' }, 'The box uses these after its next check, usually within half an hour of being turned on.' +
-      (old ? ' It needs box software 2.13 or newer.' : '')),
+      (old ? ' It needs box software 2.14 or newer.' : '')),
     el('label', {}, 'Loudest volume'), loud,
     el('label', {}, 'Volume when it\'s turned on'), start,
+    el('label', {}, 'Start a story over when its figure was away'), over,
+    el('p', { class: 'muted' }, 'After a shorter break the story carries on where it stopped.'),
     el('label', {}, 'Turn off by itself when nothing plays'), off,
     el('label', {}, 'Dim the screen'), dim,
     el('label', {}, 'Screen brightness'), bright,
@@ -862,12 +865,14 @@ function showBoxSettings() {
       el('button', { class: 'primary', onclick: () => guard(async () => {
         busy('Saving…');
         await patiently(() => api('saveSettings', { settings: { maxVolume: +loud.value, startVolume: +start.value,
-          autoOffMinutes: +off.value, dimAfterSeconds: +dim.value, brightness: +bright.value } }));
-        await refresh(); done(); showHome();
+          autoOffMinutes: +off.value, dimAfterSeconds: +dim.value, brightness: +bright.value, restartMinutes: +over.value } }));
+        await refresh(); done();
+        if (S.settings.restartMinutes === undefined) throw new Error('Saved, except when a story starts over: that needs the newest Code.gs in Apps Script.');
+        showHome();
       }) }, 'Save')));
 }
 
-// Box software updates: a .bin file from the firmware project, named like storybox-2.13.bin.
+// Box software updates: a .bin file from the firmware project, named like storybox-2.14.bin.
 // Since 2.13 the version is also written inside the file, and that one counts.
 async function uploadFirmware() {
   const f = await pickFile('.bin,application/octet-stream');

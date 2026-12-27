@@ -280,10 +280,12 @@ function studio_(req) {
 
     // Settings for the box, sent along with the list of stories. startVolume 0 = the same as last time.
     case 'saveSettings': return change_(function (lib) {
-      const limits = { maxVolume: [40, 255], startVolume: [0, 255], autoOffMinutes: [0, 240], dimAfterSeconds: [0, 3600], brightness: [20, 255] };
+      const limits = { maxVolume: [40, 255], startVolume: [0, 255], autoOffMinutes: [0, 240], dimAfterSeconds: [0, 3600], brightness: [20, 255],
+        restartMinutes: [0, 10080] };  // a figure away longer than this: its story starts over. 0 = never
       const set = {};
       Object.keys(limits).forEach(function (k) {
-        const v = Math.round(Number((req.settings || {})[k]));
+        const given = (req.settings || {})[k];
+        const v = given === undefined && k === 'restartMinutes' ? 30 : Math.round(Number(given));
         if (!(v >= limits[k][0] && v <= limits[k][1])) throw new Error('Setting out of range: ' + k);
         set[k] = v;
       });
