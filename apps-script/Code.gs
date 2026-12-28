@@ -5,13 +5,15 @@
  *   Story Box/library.json          which stories exist, their chapters and covers, which figure plays what
  *   Story Box/stories/<story id>/   the MP3 chapters and cover picture of each story
  *   Story Box/firmware/             box software updates uploaded from the Studio
+ *   Story Box/messages/             messages the kids recorded on the box
  *   Story Box/family/               recordings family sent, until they are made into a story or deleted
  *
  * Three kinds of callers, each with its own secret key:
  *   - the Studio page (STUDIO_KEY): create stories, upload chapters and covers, assign figures
- *   - the Story Box itself (BOX_KEY): read the list of stories, download files, report what it has seen
+ *   - the Story Box itself (BOX_KEY): read the list of stories, download files, report what it has seen,
+ *     hand in messages the kids recorded on the box
  *   - the family recording page (FAMILY_KEY, made by the Studio): hand in a new recording
- * The box key can only read story files; it can't change anything except the box's own status.
+ * The box key can only read story files, report the box's own status and hand in a message from the kids.
  * The family key can only add a recording. It can't list, play, change or delete anything.
  *
  * One-time setup: run setup() from the editor, then Deploy > New deployment > Web app,
@@ -25,6 +27,17 @@ const CHUNK = 2 * 1024 * 1024;  // upload piece size (Drive needs multiples of 2
 const FAMILY_MAX_SIZE = 25 * 1024 * 1024;  // one recording
 const FAMILY_MAX_WAITING = 60;             // recordings waiting in the Studio
 const FAMILY_MAX_PER_DAY = 60;             // uploads started per day, by everyone together
+
+// Messages the kids record on the box: at most a minute each.
+const MESSAGE_MAX_SIZE = 2 * 1024 * 1024 + 1024;
+const MESSAGES_MAX_WAITING = 100;          // in the Studio
+
+// Settings for the box: [smallest, largest, used when a Studio page doesn't send it].
+// startVolume 0 = the same as last time. restartMinutes: a figure away longer than this starts over, 0 = never.
+// darkBelow: the room counts as dark below this much light, 0 = never. nightVolume: percent of the usual volume.
+// motion: 0 = off, 1 = pause when tipped over, 2 = also shake or lean for another chapter.
+const SETTINGS = { maxVolume: [40, 255], startVolume: [0, 255], autoOffMinutes: [0, 240], dimAfterSeconds: [0, 3600], brightness: [20, 255],
+  restartMinutes: [0, 10080, 30], darkBelow: [0, 200, 5], nightVolume: [20, 100, 75], handWake: [0, 1, 1], motion: [0, 2, 2], messages: [0, 1, 1] };
 
 // ---------------------------------------------------------------- setup
 
@@ -71,6 +84,7 @@ function doPost(e) {
     if (req.key === P.getProperty('FAMILY_KEY')) return json_(family_(req));
     if (req.key === P.getProperty('STUDIO_KEY')) return json_(studio_(req));
     if (isBoxKey_(req.key) && req.action === 'report') return json_(report_(req));
+    if (isBoxKey_(req.key) && req.action === 'message') return json_(message_(req));
     return json_({ error: 'bad key' });
   } catch (err) {
     return json_({ error: err.message });
@@ -278,15 +292,15 @@ function studio_(req) {
       return { ok: true };
     });
 
-    // Settings for the box, sent along with the list of stories. startVolume 0 = the same as last time.
+    // Settings for the box, sent along with the list of stories.
     case 'saveSettings': return change_(function (lib) {
-      const limits = { maxVolume: [40, 255], startVolume: [0, 255], autoOffMinutes: [0, 240], dimAfterSeconds: [0, 3600], brightness: [20, 255],
-        restartMinutes: [0, 10080] };  // a figure away longer than this: its story starts over. 0 = never
-      const set = {};
-      Object.keys(limits).forEach(function (k) {
-        const given = (req.settings || {})[k];
-        const v = given === undefined && k === 'restartMinutes' ? 30 : Math.round(Number(given));
-        if (!(v >= limits[k][0] && v <= limits[k][1])) throw new Error('Setting out of range: ' + k);
+      const set = {}, before = lib.settings || {};
+      Object.keys(SETTINGS).forEach(function (k) {
+        const limits = SETTINGS[k];
+        let given = (req.settings || {})[k];
+        if (given === undefined && limits.length > 2) given = before[k] === undefined ? limits[2] : before[k];  // an older Studio page
+        const v = Math.round(Number(given));
+        if (!(v >= limits[0] && v <= limits[1])) throw new Error('Setting out of range: ' + k);
         set[k] = v;
       });
       lib.settings = set;
@@ -356,7 +370,7 @@ function state_() {
   }).sort(function (a, b) { return a.name.localeCompare(b.name); });
   const inbox = Object.keys(lib.inbox).map(function (id) {
     const r = lib.inbox[id];
-    return { id: id, who: r.who, title: r.title, secs: r.secs, at: r.at };
+    return { id: id, who: r.who, title: r.title, secs: r.secs, at: r.at, kids: !!r.kids };
   }).sort(function (a, b) { return b.at - a.at; });
   return { stories: stories, figures: figures, box: lib.box, firmware: lib.firmware || null, inbox: inbox,
     settings: lib.settings || null };
@@ -447,7 +461,12 @@ function drivePut_(url, range, payload) {
   });
 }
 
-// ---------------------------------------------------------------- Family recordings
+// ---------------------------------------------------------------- Family recordings and messages from the kids
+
+// How many recordings wait in the Studio: from the box (kids) or from family.
+function waiting_(lib, kids) {
+  return Object.keys(lib.inbox).filter(function (id) { return !!lib.inbox[id].kids === kids; }).length;
+}
 
 function recording_(lib, id) {
   const rec = Object.prototype.hasOwnProperty.call(lib.inbox, id) && lib.inbox[id];
@@ -472,7 +491,7 @@ function familyBegin_(req) {
   if (!(size > 0) || size % 1) throw new Error('bad request');
   if (size > FAMILY_MAX_SIZE) throw new Error('too big');
   if (!/^(audio|video)\/[a-z0-9.+-]+$/.test(mime)) throw new Error('not a sound file');
-  if (Object.keys(lib_().inbox).length >= FAMILY_MAX_WAITING) throw new Error('full');
+  if (waiting_(lib_(), false) >= FAMILY_MAX_WAITING) throw new Error('full');
 
   const today = new Date().toISOString().slice(0, 10);
   const count = String(P.getProperty('FAMILY_COUNT') || '').split(' ');  // "2026-12-25 7"
@@ -536,7 +555,7 @@ function manifest_(lib) {
   });
   const digest = Utilities.computeDigest(Utilities.DigestAlgorithm.MD5, JSON.stringify(figures));
   const v = digest.map(function (b) { return ('0' + (b & 0xff).toString(16)).slice(-2); }).join('');
-  const out = { v: v, figures: figures };
+  const out = { v: v, figures: figures, msg: true };  // msg: the box may send messages from the kids
   if (lib.firmware) out.fw = { v: lib.firmware.v, id: lib.firmware.id, s: lib.firmware.size, md5: lib.firmware.md5 };
   if (lib.settings) out.set = lib.settings;
   const server = P.getProperty('MOVE_SERVER'), key = P.getProperty('MOVE_KEY');
@@ -564,6 +583,37 @@ function fileChunk_(lib, id, start, len) {
   return Utilities.base64Encode(r.getContent());
 }
 
+// A message the kids recorded on the box, whole and in one go: a WAV sound of at most a minute.
+// Safe to repeat: if the answer gets lost, the box sends it again, and it still shows up only once.
+// The box takes "bad message" as: never send this one again.
+function message_(req) {
+  const id = String(req.id || ''), size = Number(req.size);
+  if (!/^[0-9a-f]{8}$/.test(id) || !(size > 44) || size > MESSAGE_MAX_SIZE) return { error: 'bad message' };
+  const known = function (lib) { return (lib.box.messages || []).indexOf(id) >= 0; };
+  const now = lib_();
+  if (known(now)) return { ok: true };
+  if (waiting_(now, true) >= MESSAGES_MAX_WAITING) throw new Error('full');
+  const bytes = Utilities.base64Decode(String(req.b64 || ''));
+  if (bytes.length !== size) throw new Error('incomplete');
+  if (String.fromCharCode.apply(null, Array.prototype.slice.call(bytes, 0, 4)) !== 'RIFF') return { error: 'bad message' };
+  const ago = Math.max(0, Math.min(Number(req.ago) || 0, 90 * 86400)) * 1000;  // it may have waited for Wi-Fi
+  const at = Date.now() - ago;
+  const name = 'From the kids ' + new Date(at).toISOString().slice(0, 16).replace('T', ' ').replace(':', '.') + ' UTC.wav';
+  const file = sub_(root_(), 'messages').createFile(Utilities.newBlob(bytes, 'audio/wav', name));
+  try {
+    return change_(function (lib) {
+      if (known(lib)) { trash_(file.getId()); return { ok: true }; }
+      lib.box.messages = (lib.box.messages || []).concat(id).slice(-200);
+      lib.inbox['m' + id] = { kids: true, who: 'The kids', title: '', secs: Math.max(0, Math.min(Math.round(Number(req.secs) || 0), 120)),
+        mime: 'audio/wav', fileId: file.getId(), at: at };
+      return { ok: true };
+    });
+  } catch (err) {
+    trash_(file.getId());  // the box sends it again
+    throw err;
+  }
+}
+
 // The box checks in: battery, firmware version, and figures it has seen.
 function report_(req) {
   return change_(function (lib) {
@@ -571,6 +621,10 @@ function report_(req) {
     b.lastSeen = Date.now();
     if (req.battery !== undefined) b.battery = Number(req.battery);
     if (req.fw) b.fw = String(req.fw).slice(0, 20);
+    if (req.sensors) {  // light < 0 = no such sensor
+      b.sensors = { light: Number(req.sensors.light), motion: !!req.sensors.motion, mic: !!req.sensors.mic,
+        waiting: Number(req.sensors.waiting) || 0 };
+    }
     if (req.sync) b.sync = String(req.sync).slice(0, 300);
     // "Update 2.5 didn't start/work": the box went back and won't install that version again.
     // ("Update 2.5 was undone" is different: the box tries that one again later.)

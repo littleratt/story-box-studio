@@ -559,7 +559,13 @@ function showHome() {
   for (const rec of kept.values()) app.append(keptCard(rec));
   app.append(boxCard);
 
-  const inbox = S.inbox || [];
+  const kids = (S.inbox || []).filter((r) => r.kids), inbox = (S.inbox || []).filter((r) => !r.kids);
+  const unsent = (box.sensors && box.sensors.waiting) || 0;
+  if (kids.length || unsent) {
+    app.append(el('h2', {}, 'From the kids'));
+    if (unsent) app.append(el('p', { class: 'muted' }, unsent + (unsent === 1 ? ' more message was' : ' more messages were') + ' still on the box at its last check.'));
+    for (const r of kids) app.append(recordingCard(r));
+  }
   app.append(el('h2', {}, 'From family'));
   if (!inbox.length) app.append(el('p', { class: 'muted' }, 'No new recordings. Send someone a link and they can record a story on their own phone.'));
   for (const r of inbox) app.append(recordingCard(r));
@@ -618,8 +624,8 @@ function recordingCard(r) {
   const player = el('audio', { controls: true, class: 'hidden' });
   const fetchAudio = async () => { const a = await api('inboxGet', { id: r.id }); return b64ToBlob(a.b64, a.mime); };
   return el('div', { class: 'card notice' },
-    el('div', { class: 'title-ellipsis' }, r.title || 'A story from ' + r.who),
-    el('div', { class: 'muted' }, 'From ' + r.who + (r.secs ? ' · ' + mmss(r.secs) : '') + ' · ' + ago(r.at)),
+    el('div', { class: 'title-ellipsis' }, r.kids ? '🦉 A message from the kids' : r.title || 'A story from ' + r.who),
+    el('div', { class: 'muted' }, (r.kids ? 'Recorded on the box' : 'From ' + r.who) + (r.secs ? ' · ' + mmss(r.secs) : '') + ' · ' + ago(r.at)),
     player,
     el('div', { class: 'buttons' },
       el('button', { class: 'small', onclick: () => guard(async () => {
@@ -628,7 +634,14 @@ function recordingCard(r) {
         player.classList.remove('hidden'); done();
         player.play().catch(() => {});  // some browsers want a tap on the player itself
       }) }, '▶ Listen'),
-      el('button', { class: 'small primary', onclick: () => guard(async () => {
+      r.kids ? el('button', { class: 'small', onclick: () => guard(async () => {
+        busy('Loading the recording…');
+        const url = URL.createObjectURL(await fetchAudio()), d = new Date(r.at), two = (n) => String(n).padStart(2, '0');
+        done();
+        el('a', { href: url, download: 'message-from-the-kids-' + d.getFullYear() + '-' + two(d.getMonth() + 1) + '-' + two(d.getDate()) +
+          '-' + two(d.getHours()) + two(d.getMinutes()) + '.wav' }).click();
+      }) }, 'Save a copy') : null,
+      r.kids ? null : el('button', { class: 'small primary', onclick: () => guard(async () => {
         const got = await acceptRecording(r, fetchAudio);
         busy('Making a cover…', 1);
         const fileId = await upload(got.sid, 'cover', await coverFromTitle(got.title), 'Making a cover');
@@ -636,7 +649,7 @@ function recordingCard(r) {
         await refresh(); done();
         showFigure({ uid: '', name: '', storyId: got.sid }, true);
       }) }, '✨ Make a figure'),
-      S.stories.length ? el('button', { class: 'small', onclick: () => guard(async () => {
+      S.stories.length && !r.kids ? el('button', { class: 'small', onclick: () => guard(async () => {
         const sid = await pickStory(); if (!sid) return;
         await acceptRecording(r, fetchAudio, sid);
         await refresh(); done(); showStory(sid);
@@ -839,7 +852,8 @@ function showBoxSettings() {
     app.append(el('p', {}, 'The back end needs its update first: paste the new Code.gs into Apps Script and deploy a new version.'));
     return;
   }
-  const now = Object.assign({ maxVolume: 255, startVolume: 0, autoOffMinutes: 10, dimAfterSeconds: 30, brightness: 160, restartMinutes: 30 }, S.settings || {});
+  const now = Object.assign({ maxVolume: 255, startVolume: 0, autoOffMinutes: 10, dimAfterSeconds: 30, brightness: 160, restartMinutes: 30,
+    darkBelow: 5, nightVolume: 75, handWake: 1, motion: 2, messages: 1 }, S.settings || {});
   const pick = (value, options) => {
     if (!options.some(([v]) => v === value)) options.push([value, 'As it is now (' + value + ')']);
     return el('select', {}, options.map(([v, t]) => el('option', { value: v, selected: v === value }, t)));
@@ -850,10 +864,16 @@ function showBoxSettings() {
   const dim = pick(now.dimAfterSeconds, [[15, 'After 15 seconds'], [30, 'After 30 seconds'], [60, 'After 1 minute'], [300, 'After 5 minutes'], [0, 'Never']]);
   const over = pick(now.restartMinutes, [[10, 'After 10 minutes'], [30, 'After 30 minutes'], [60, 'After 1 hour'], [120, 'After 2 hours'], [720, 'After 12 hours'], [0, 'Never, always carry on']]);
   const bright = pick(now.brightness, [[60, 'Low'], [110, 'Medium'], [160, 'Normal'], [255, 'Bright']]);
-  const old = !(S.box && S.box.fw) || newerVersion('2.14', S.box.fw);
+  const dark = pick(now.darkBelow, [[2, 'Only when it\'s very dark'], [5, 'In a dark room'], [15, 'Also in a dim room'], [0, 'Never']]);
+  const night = pick(now.nightVolume, [[100, 'Same as by day'], [75, 'A little quieter'], [50, 'Much quieter']]);
+  const hand = pick(now.handWake, [[1, 'Yes'], [0, 'No']]);
+  const move = pick(now.motion, [[2, 'Change chapter, pause if tipped'], [1, 'Only pause if tipped over'], [0, 'Nothing']]);
+  const msgs = pick(now.messages, [[1, 'Yes'], [0, 'No']]);
+  const sens = S.box && S.box.sensors;
+  const old = !(S.box && S.box.fw) || newerVersion('2.15', S.box.fw);
   app.append(
     el('p', { class: 'muted' }, 'The box uses these after its next check, usually within half an hour of being turned on.' +
-      (old ? ' It needs box software 2.14 or newer.' : '')),
+      (old ? ' All of them together need box software 2.15 or newer.' : '')),
     el('label', {}, 'Loudest volume'), loud,
     el('label', {}, 'Volume when it\'s turned on'), start,
     el('label', {}, 'Start a story over when its figure was away'), over,
@@ -861,13 +881,26 @@ function showBoxSettings() {
     el('label', {}, 'Turn off by itself when nothing plays'), off,
     el('label', {}, 'Dim the screen'), dim,
     el('label', {}, 'Screen brightness'), bright,
+    el('h2', {}, 'In the dark'),
+    el('label', {}, 'Soft screen and night volume'), dark,
+    el('p', { class: 'muted' }, 'The screen goes to its lowest light, and off once it dims.' +
+      (sens ? sens.light < 0 ? ' This box has no light sensor.' : ' At its last check the box measured ' + sens.light +
+        '. It counts as dark below ' + now.darkBelow + '.' : '')),
+    el('label', {}, 'Volume in the dark'), night,
+    el('h2', {}, 'Hands, movement and messages'),
+    el('label', {}, 'A hand near the screen wakes it'), hand,
+    el('label', {}, 'When the box is moved during a story'), move,
+    el('p', { class: 'muted' }, 'Shake it, or lean it to the right and back: next chapter. Lean it to the left and back: this chapter again, or the one before.'),
+    el('label', {}, 'The kids can record messages for you'), msgs,
+    el('p', { class: 'muted' }, 'With a tap on the owl\'s red button, up to a minute each. They show up here under “From the kids”.'),
     el('div', { class: 'buttons', style: 'margin-top:18px' },
       el('button', { class: 'primary', onclick: () => guard(async () => {
         busy('Saving…');
         await patiently(() => api('saveSettings', { settings: { maxVolume: +loud.value, startVolume: +start.value,
-          autoOffMinutes: +off.value, dimAfterSeconds: +dim.value, brightness: +bright.value, restartMinutes: +over.value } }));
+          autoOffMinutes: +off.value, dimAfterSeconds: +dim.value, brightness: +bright.value, restartMinutes: +over.value,
+          darkBelow: +dark.value, nightVolume: +night.value, handWake: +hand.value, motion: +move.value, messages: +msgs.value } }));
         await refresh(); done();
-        if (S.settings.restartMinutes === undefined) throw new Error('Saved, except when a story starts over: that needs the newest Code.gs in Apps Script.');
+        if (S.settings.messages === undefined) throw new Error('Saved, except the newest settings: they need the newest Code.gs in Apps Script.');
         showHome();
       }) }, 'Save')));
 }
