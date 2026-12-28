@@ -5,7 +5,7 @@ The Studio has two parts:
 | Part | Where it lives | What it does |
 |---|---|---|
 | Back end (`apps-script/`) | Your Google account (Apps Script + a "Story Box" Drive folder) | Stores stories and figures, and lets the box download them |
-| Studio page (`docs/index.html`) | Any free https web host (GitHub Pages) | Records chapters, makes MP3s and covers, and scans figures on Android |
+| Studio page (`docs/index.html`, with `docs/audio.js`) | Any free https web host (GitHub Pages) | Records chapters, makes MP3s and covers, and scans figures on Android |
 
 ## Part 1: back end (about 10 minutes)
 
@@ -47,11 +47,26 @@ Keep the link private: anyone who has it can change your stories.
 **Send a recording link**. The first time, this creates the FAMILY_KEY; there is nothing to set up in Apps Script
 beyond having the current `Code.gs` deployed. Recordings show up in the Studio under **From family**.
 
+## Moving the box to a new address or key
+
+Box software 2.13 and newer can learn a new web app address or box key over Wi-Fi, so the SD card can stay in the box.
+You only need this if the address has to change (for example a new Google account) or BOX_KEY has leaked.
+
+1. In the **old** Apps Script project, open **Project Settings → Script properties → Edit script properties**.
+2. Add **MOVE_KEY**: the new box key. For a new project, that's the BOX_KEY of the new project.
+   For a leaked key, make up a new one of 32 letters and numbers.
+3. Only if the address changes, add **MOVE_SERVER**: the new web app URL (ends in `/exec`).
+4. Click **Save script properties** and leave the box on near its Wi-Fi. It tests the new address and key first and only
+   switches if they work. The box then reports "now uses the new address or key".
+5. New project: leave the old one in place for a few weeks; the box keeps its address as a spare.
+   Leaked key: now set **BOX_KEY** to the same value as MOVE_KEY and delete MOVE_KEY.
+
 ## Keys
 
 - **STUDIO_KEY**: for the Studio page. Lets someone change stories.
-- **BOX_KEY**: goes on the box's SD card (next firmware update). Only lets someone download story files.
+- **BOX_KEY**: goes on the box's SD card. Only lets someone download story files.
 - **FAMILY_KEY**: inside the family recording link. Only lets someone add a recording; it can't see, play or change anything.
   If it leaks, tap **Turn off old links** in the Studio.
-- If another key leaks: in Apps Script, open **Project Settings → Script properties**, delete it, and run `setup` again.
-  That creates a new one. Then update the setup link (or the SD card).
+- If BOX_KEY leaks: see "Moving the box" above.
+- If STUDIO_KEY leaks: in Apps Script, open **Project Settings → Script properties**, delete it, and run `setup` again.
+  That creates a new one. Then update the setup link.

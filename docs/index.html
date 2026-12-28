@@ -6,6 +6,7 @@
 <title>Story Box Studio</title>
 <meta name="theme-color" content="#1d3557">
 <script src="https://cdnjs.cloudflare.com/ajax/libs/lamejs/1.2.1/lame.min.js"></script>
+<script src="audio.js"></script>
 <style>
   :root {
     --bg: #f6f3ee; --card: #ffffff; --ink: #1f2430; --muted: #6b7180; --line: #e3ded5;
@@ -107,9 +108,27 @@ async function api(action, data = {}) {
   });
   if (!res.ok) throw new Error('Server error ' + res.status);
   const j = await res.json();
-  if (j.error) throw new Error(j.error);
+  if (j.error) throw Object.assign(new Error(j.error), { answer: j.error });
   return j;
 }
+
+// Errors that trying again can't fix.
+const FINAL = /^(bad key|Unknown action|Story not found|Google Drive could not open|library\.json)/;
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+// Tries again by itself when the connection drops for a moment.
+async function patiently(fn) {
+  for (let fails = 0; ;) {
+    try { return await fn(); }
+    catch (e) {
+      if (FINAL.test(e.answer || '') || ++fails > 4) throw e;
+      await wait(1500 * fails);
+    }
+  }
+}
+
+// Ask before leaving while a recording could get lost.
+let atRisk = 0;
+window.addEventListener('beforeunload', (e) => { if (atRisk) { e.preventDefault(); e.returnValue = ''; } });
 
 // ============================================================ little helpers
 const $ = (id) => document.getElementById(id);
@@ -153,7 +172,11 @@ function pickFile(accept, capture) {
     i.click();
   });
 }
-const tick = () => new Promise((r) => setTimeout(r, 0));
+function newerVersion(a, b) {  // is "2.10" newer than "2.9"?
+  const x = String(a).split('.').map(Number), y = String(b).split('.').map(Number);
+  for (let i = 0; i < 3; i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0);
+  return false;
+}
 
 function busy(msg, frac) {
   $('busy').classList.remove('hidden');
@@ -187,77 +210,132 @@ function confirmBox(title, text, yesLabel) {
   });
 }
 
-// ============================================================ audio: anything -> MP3
-// Mono, 44.1 kHz, 64 kbps: clear for voices, small files, and what the box plays best.
-const MP3_RATE = 44100, MP3_KBPS = 64;
-
-async function toMp3(blob, onProgress) {
-  onProgress('Reading the sound…', 0);
-  const ac = new (window.AudioContext || window.webkitAudioContext)();
-  let decoded;
-  try { decoded = await ac.decodeAudioData(await blob.arrayBuffer()); }
-  finally { ac.close(); }
-
-  // Mix down to one channel at 44.1 kHz.
-  const length = Math.ceil(decoded.duration * MP3_RATE);
-  const off = new OfflineAudioContext(1, length, MP3_RATE);
-  const src = off.createBufferSource();
-  src.buffer = decoded;
-  src.connect(off.destination);
-  src.start();
-  const data = (await off.startRendering()).getChannelData(0);
-
-  // Trim silence at both ends (keeps a short pause), then make the loudest moment the same
-  // level in every chapter, so the kids don't need to change the volume between stories.
-  let peak = 0;
-  for (let i = 0; i < data.length; i++) { const a = Math.abs(data[i]); if (a > peak) peak = a; }
-  if (peak < 0.001) throw new Error('The recording is silent. Check that the microphone is allowed and working.');
-  const thr = peak * 0.04, pad = Math.round(0.3 * MP3_RATE);
-  let a = 0, b = data.length - 1;
-  while (a < b && Math.abs(data[a]) < thr) a++;
-  while (b > a && Math.abs(data[b]) < thr) b--;
-  a = Math.max(0, a - pad); b = Math.min(data.length - 1, b + pad);
-  const gain = Math.min(0.89 / peak, 10);
-
-  const enc = new lamejs.Mp3Encoder(1, MP3_RATE, MP3_KBPS);
-  const BLOCK = 1152 * 16;
-  const pcm = new Int16Array(BLOCK);
-  const parts = [];
-  for (let i = a, n = 0; i <= b; i += BLOCK, n++) {
-    const end = Math.min(i + BLOCK, b + 1);
-    for (let j = i; j < end; j++) {
-      const v = Math.max(-1, Math.min(1, data[j] * gain));
-      pcm[j - i] = v < 0 ? v * 32768 : v * 32767;
-    }
-    const out = enc.encodeBuffer(pcm.subarray(0, end - i));
-    if (out.length) parts.push(new Uint8Array(out.buffer, out.byteOffset, out.length).slice());
-    if (n % 20 === 0) { onProgress('Making the MP3…', (i - a) / (b - a + 1)); await tick(); }
-  }
-  const tail = enc.flush();
-  if (tail.length) parts.push(new Uint8Array(tail.buffer, tail.byteOffset, tail.length).slice());
-  return { blob: new Blob(parts, { type: 'audio/mpeg' }), secs: (b - a + 1) / MP3_RATE };
-}
-
 // ============================================================ uploads
+// (toMp3 is in audio.js)
+
+// Sends a file in pieces. A piece that gets lost is sent again; the server says how far it got.
 async function upload(sid, kind, blob, label, extra) {
-  const begin = await api('uploadBegin', Object.assign({ sid, kind, size: blob.size }, extra || {}));
-  let fileId = null;
-  for (let start = 0; start < blob.size; start += begin.chunk) {
+  let begin = null, start = 0, fails = 0;
+  for (;;) {
     busy(label + ' ' + Math.round((start / blob.size) * 100) + '%', start / blob.size);
-    const piece = blob.slice(start, Math.min(start + begin.chunk, blob.size));
-    const r = await api('uploadChunk', { url: begin.url, start, total: blob.size, b64: await blobToB64(piece) });
-    if (r.done) fileId = r.fileId;
+    try {
+      if (!begin) { begin = await api('uploadBegin', Object.assign({ sid, kind, size: blob.size }, extra || {})); start = 0; }
+      const piece = blob.slice(start, Math.min(start + begin.chunk, blob.size));
+      const r = await api('uploadChunk', { url: begin.url, start, total: blob.size, b64: await blobToB64(piece) });
+      if (r.done) return r.fileId;
+      const next = r.next != null ? r.next : start + begin.chunk;
+      if (next > start) fails = 0; else if (++fails > 6) throw new Error('The upload did not finish.');
+      start = next;
+    } catch (e) {
+      if (FINAL.test(e.answer || '') || ++fails > 6) throw e;
+      if (fails === 3) begin = null;  // this upload seems stuck: start a fresh one
+      busy('The connection dropped. Trying again…', start / blob.size);
+      await wait(1500 * fails);
+    }
   }
-  if (!fileId) throw new Error('The upload did not finish. Please try again.');
-  return fileId;
 }
 
-async function saveChapterAudio(sid, sourceBlob, replaceIndex) {
-  const mp3 = await toMp3(sourceBlob, (msg, f) => busy(msg, f));
-  if (mp3.secs > 40 * 60) throw new Error('That chapter is over 40 minutes. Please split it into shorter chapters.');
-  const fileId = await upload(sid, 'chapter', mp3.blob, 'Uploading');
+// rec: { sid, blob, replaceId } and, once known, { fileId, secs }. "note" is called when it learns more.
+async function saveChapterAudio(rec, note) {
+  if (!rec.fileId) {
+    const mp3 = await toMp3(rec.blob, (msg, f) => busy(msg, f));
+    if (mp3.secs > 40 * 60) throw new Error('That chapter is over 40 minutes. Please split it into shorter chapters.');
+    rec.fileId = await upload(rec.sid, 'chapter', mp3.blob, 'Uploading');
+    rec.secs = mp3.secs;
+    if (note) await note(rec);
+  }
   busy('Saving…', 1);
-  await api('addChapter', { sid, fileId, secs: mp3.secs, replace: replaceIndex });
+  await patiently(async () => {
+    // Look first: perhaps it was saved the last time and only the answer got lost.
+    await refresh();
+    const s = storyById(rec.sid);
+    if (!s) throw Object.assign(new Error('Story not found'), { answer: 'Story not found' });
+    if (s.chapters.some((c) => c.id === rec.fileId)) return;
+    const i = rec.replaceId ? s.chapters.findIndex((c) => c.id === rec.replaceId) : -1;
+    await api('addChapter', { sid: rec.sid, fileId: rec.fileId, secs: rec.secs,
+      replace: i >= 0 ? i : null, replaceId: i >= 0 ? rec.replaceId : null });
+  });
+}
+
+// ============================================================ recordings that aren't sent yet
+// A recording is kept on this device until it is safely in the library, so a bad connection, a
+// closed page or an empty battery can't lose it.
+const kept = new Map();  // id -> recording
+const keptDb = new Promise((resolve) => {
+  try {
+    const q = indexedDB.open('storybox', 1);
+    q.onupgradeneeded = () => q.result.createObjectStore('recordings', { keyPath: 'id' });
+    q.onsuccess = () => resolve(q.result);
+    q.onerror = q.onblocked = () => resolve(null);
+  } catch (e) { resolve(null); }
+});
+async function keptStore(work) {  // false = this browser won't store it, so it's only kept while the page is open
+  const db = await keptDb;
+  if (!db) return false;
+  return new Promise((resolve) => {
+    try {
+      const t = db.transaction('recordings', 'readwrite');
+      work(t.objectStore('recordings'));
+      t.oncomplete = () => resolve(true);
+      t.onerror = t.onabort = () => resolve(false);
+    } catch (e) { resolve(false); }
+  });
+}
+async function keep(rec) { kept.set(rec.id, rec); rec.stored = await keptStore((s) => s.put(rec)); }
+async function forget(rec) { kept.delete(rec.id); await keptStore((s) => s.delete(rec.id)); }
+async function loadKept() {
+  await keptStore((s) => { s.getAll().onsuccess = (e) => { for (const r of e.target.result) kept.set(r.id, r); }; });
+}
+
+async function saveRecording(sid, blob, replaceId) {
+  const rec = { id: 'k' + Date.now(), sid, title: storyById(sid).title, blob, replaceId, at: Date.now() };
+  atRisk++;
+  try { await keep(rec); return await sendKept(rec); }
+  finally { atRisk--; }
+}
+async function sendKept(rec) {
+  if (rec.fileId === undefined) busy('Getting ready…');
+  try { await saveChapterAudio(rec, keep); }
+  catch (e) {
+    console.error(e);
+    done();
+    const why = e.answer || e.message || String(e);
+    alertBox('Not sent yet', 'Your recording is safe on this device. You\'ll find it at the top of the Studio' +
+      (rec.stored ? '.' : ', as long as this page stays open.') +
+      (e.silent || e.answer || /40 minutes/.test(why) ? '\n\n' + why : '\n\nCheck the internet connection, then tap "Send again".'));
+    return false;
+  }
+  await forget(rec);
+  return true;
+}
+function keptCard(rec) {
+  const player = el('audio', { controls: true, class: 'hidden' });
+  const ext = /mp4|m4a/.test(rec.blob.type) ? 'm4a' : 'webm';
+  return el('div', { class: 'card notice' },
+    el('div', { style: 'font-weight:600' }, 'A recording that isn\'t sent yet'),
+    el('div', { class: 'muted' }, 'For “' + (rec.title || 'a story') + '” · ' + ago(rec.at) + ' · kept on this device'),
+    player,
+    el('div', { class: 'buttons' },
+      el('button', { class: 'small primary', onclick: () => guard(async () => {
+        busy('Connecting…'); await patiently(refresh); done();
+        if (!storyById(rec.sid)) {  // that story was deleted
+          const sid = S.stories.length ? await pickStory() : null;
+          if (!sid) throw new Error('The story it was for is gone. Make a new story first, then send it again.');
+          Object.assign(rec, { sid, replaceId: null, fileId: undefined });
+        }
+        if (await sendKept(rec)) { await refresh(); done(); showStory(rec.sid); } else showHome();
+      }) }, 'Send again'),
+      el('button', { class: 'small', onclick: () => {
+        player.src = URL.createObjectURL(rec.blob);
+        player.classList.remove('hidden'); player.play().catch(() => {});
+      } }, '▶ Listen'),
+      el('button', { class: 'small', onclick: () => {
+        el('a', { href: URL.createObjectURL(rec.blob), download: 'story-recording.' + ext }).click();
+      } }, 'Save a copy'),
+      el('button', { class: 'small danger', title: 'Delete', onclick: () => guard(async () => {
+        if (!await confirmBox('Delete this recording?', 'It was never sent, so it can\'t be brought back.', 'Delete')) return;
+        await forget(rec); showHome();
+      }) }, '🗑')));
 }
 
 // ============================================================ covers (320 x 240, plain JPEG)
@@ -307,7 +385,8 @@ async function coverFromTitle(title) {
 // ============================================================ recorder dialog
 function recordDialog() {
   return new Promise((resolve) => {
-    let stream, recorder, chunks = [], t0 = 0, timerId, raf, actx, resultBlob = null;
+    let stream, recorder, chunks = [], t0 = 0, timerId, raf, actx, resultBlob = null, lock = null, risk = 0;
+    const setRisk = (v) => { atRisk += v - risk; risk = v; };
     const timer = el('div', { class: 'timer' }, '0:00');
     const meterBar = el('div');
     const btn = el('button', { class: 'recbtn' }, 'Record');
@@ -325,9 +404,19 @@ function recordDialog() {
     const cleanup = () => {
       clearInterval(timerId); cancelAnimationFrame(raf);
       if (stream) stream.getTracks().forEach((t) => t.stop());
-      if (actx) actx.close();
+      if (actx && actx.state !== 'closed') actx.close();
+      if (lock) { lock.release().catch(() => {}); lock = null; }
     };
-    const close = (v) => { cleanup(); ov.remove(); resolve(v); };
+    // Keep the screen on: a phone that goes to sleep stops recording.
+    const keepAwake = async () => {
+      try { if (!lock || lock.released) lock = await navigator.wakeLock.request('screen'); } catch (e) { /* not supported */ }
+    };
+    const onShow = () => { if (!document.hidden && recorder && recorder.state === 'recording') keepAwake(); };
+    document.addEventListener('visibilitychange', onShow);
+    const close = (v) => {
+      document.removeEventListener('visibilitychange', onShow);
+      cleanup(); setRisk(0); ov.remove(); resolve(v);
+    };
 
     async function start() {
       try {
@@ -362,6 +451,7 @@ function recordDialog() {
         hint.textContent = 'Listen back. If you like it, tap "Use this recording".';
       };
       recorder.start(1000);
+      setRisk(1); keepAwake();
       t0 = Date.now();
       timerId = setInterval(() => (timer.textContent = mmss((Date.now() - t0) / 1000)), 250);
       btn.textContent = 'Stop'; btn.classList.add('stop');
@@ -376,11 +466,14 @@ function recordDialog() {
       player.classList.add('hidden'); useBtn.classList.add('hidden'); againBtn.classList.add('hidden');
       btn.classList.remove('hidden', 'stop'); btn.textContent = 'Record';
       timer.textContent = '0:00'; meterBar.style.width = '0';
-      recorder = null; resultBlob = null;
+      recorder = null; resultBlob = null; setRisk(0);
       hint.textContent = 'Tap Record to start again.';
     };
     useBtn.onclick = () => close(resultBlob);
-    cancelBtn.onclick = () => close(null);
+    cancelBtn.onclick = async () => {
+      if (recorder && !await confirmBox('Throw this recording away?', 'It can\'t be brought back.', 'Throw away')) return;
+      close(null);
+    };
   });
 }
 
@@ -454,14 +547,16 @@ function showHome() {
         el('div', { class: 'muted', style: 'margin-top:6px' }, S.firmware
           ? 'Box software in the Studio: v' + S.firmware.v + (box.fw === S.firmware.v ? ' (installed)'
               : box.badFw === S.firmware.v ? ' (didn\'t work on the box, so it stays on v' + (box.fw || '?') + '. Upload a fix with a higher number, like v' + S.firmware.v + '.1)'
-              : box.fw ? ' (box will update)' : '')
+              : !box.fw ? '' : newerVersion(S.firmware.v, box.fw) ? ' (box will update)' : ' (older than the one on the box)')
           : 'No box software update uploaded.'))),
     el('div', { class: 'buttons' },
-      el('button', { class: 'small', onclick: () => guard(uploadFirmware) }, '⬆ Upload box update')));
+      el('button', { class: 'small', onclick: () => guard(uploadFirmware) }, '⬆ Upload box update'),
+      el('button', { class: 'small', onclick: () => showBoxSettings() }, '⚙ Box settings')));
 
   const known = new Set(S.figures.map((f) => f.uid));
   const seen = Object.keys(box.seen || {}).filter((u) => !known.has(u));
 
+  for (const rec of kept.values()) app.append(keptCard(rec));
   app.append(boxCard);
 
   const inbox = S.inbox || [];
@@ -656,7 +751,7 @@ function showStory(sid) {
       el('button', { class: 'small', title: 'Move down', disabled: i === s.chapters.length - 1, onclick: () => guard(async () => { busy('Moving…'); await api('moveChapter', { sid, index: i, delta: 1 }); await reload(); }) }, '↓'),
       el('button', { class: 'small', onclick: () => guard(async () => {
         const blob = await recordDialog(); if (!blob) return;
-        await saveChapterAudio(sid, blob, i); await reload();
+        if (await saveRecording(sid, blob, c.id)) await reload(); else showHome();
       }) }, 'Redo'),
       el('button', { class: 'small danger', title: 'Delete', onclick: () => guard(async () => {
         if (!await confirmBox('Delete chapter ' + (i + 1) + '?', 'It goes to the Drive trash, so it can be recovered for 30 days.', 'Delete')) return;
@@ -679,12 +774,22 @@ function showStory(sid) {
     el('div', { class: 'buttons' },
       el('button', { class: 'primary', onclick: () => guard(async () => {
         const blob = await recordDialog(); if (!blob) return;
-        await saveChapterAudio(sid, blob, null); await reload();
+        if (await saveRecording(sid, blob, null)) await reload(); else showHome();
       }) }, '🎙 Record a chapter'),
       el('button', { onclick: () => guard(async () => {
         const f = await pickFile('audio/*,video/*'); if (!f) return;
-        await saveChapterAudio(sid, f, null); await reload();
-      }) }, '📁 Add a sound file')),
+        await saveChapterAudio({ sid, blob: f }); await reload();
+      }) }, '📁 Add a sound file'),
+      s.chapters.length ? el('button', { onclick: () => guard(async () => {
+        if (!await confirmBox('Even out the sound?', 'Every chapter of this story gets the same loudness, also if a bump made it too quiet. ' +
+          'Only needed for chapters made before the December 2026 update. The old versions go to the Drive trash for 30 days.', 'Even out')) return;
+        for (let i = 0; i < s.chapters.length; i++) {
+          busy('Chapter ' + (i + 1) + ' of ' + s.chapters.length + '…');
+          const got = await patiently(() => api('getChapter', { sid, index: i, id: s.chapters[i].id }));
+          await saveChapterAudio({ sid, blob: b64ToBlob(got.b64, 'audio/mpeg'), replaceId: s.chapters[i].id });
+        }
+        await reload();
+      }) }, '🔊 Even out the sound') : null),
     el('label', {}, 'Figures'),
     el('p', { class: 'muted' }, figs.length ? 'Played by: ' + figs.map((f) => f.name).join(', ') : 'No figure plays this yet. Go back and tap a figure to choose this story.'),
     el('div', { class: 'buttons', style: 'margin-top:30px' },
@@ -727,27 +832,75 @@ function showFigure(f, isNew) {
       }) }, 'Remove figure') : null));
 }
 
-// Box software updates: a .bin file from the firmware project, named like storybox-2.2.bin.
+// Settings the box picks up at its next check. Volumes are 0...255 on the box and shown as percentages.
+function showBoxSettings() {
+  screen('Box settings', () => showHome());
+  if (S.settings === undefined) {
+    app.append(el('p', {}, 'The back end needs its update first: paste the new Code.gs into Apps Script and deploy a new version.'));
+    return;
+  }
+  const now = Object.assign({ maxVolume: 255, startVolume: 0, autoOffMinutes: 10, dimAfterSeconds: 30, brightness: 160, restartMinutes: 30 }, S.settings || {});
+  const pick = (value, options) => {
+    if (!options.some(([v]) => v === value)) options.push([value, 'As it is now (' + value + ')']);
+    return el('select', {}, options.map(([v, t]) => el('option', { value: v, selected: v === value }, t)));
+  };
+  const loud = pick(now.maxVolume, [[255, '100% (as loud as it goes)'], [230, '90%'], [204, '80%'], [179, '70%'], [153, '60%'], [128, '50%']]);
+  const start = pick(now.startVolume, [[0, 'Same as last time'], [255, 'As loud as allowed'], [192, '75%'], [128, '50%']]);
+  const off = pick(now.autoOffMinutes, [[10, 'After 10 minutes'], [20, 'After 20 minutes'], [30, 'After 30 minutes'], [60, 'After 1 hour'], [0, 'Never']]);
+  const dim = pick(now.dimAfterSeconds, [[15, 'After 15 seconds'], [30, 'After 30 seconds'], [60, 'After 1 minute'], [300, 'After 5 minutes'], [0, 'Never']]);
+  const over = pick(now.restartMinutes, [[10, 'After 10 minutes'], [30, 'After 30 minutes'], [60, 'After 1 hour'], [120, 'After 2 hours'], [720, 'After 12 hours'], [0, 'Never, always carry on']]);
+  const bright = pick(now.brightness, [[60, 'Low'], [110, 'Medium'], [160, 'Normal'], [255, 'Bright']]);
+  const old = !(S.box && S.box.fw) || newerVersion('2.14', S.box.fw);
+  app.append(
+    el('p', { class: 'muted' }, 'The box uses these after its next check, usually within half an hour of being turned on.' +
+      (old ? ' It needs box software 2.14 or newer.' : '')),
+    el('label', {}, 'Loudest volume'), loud,
+    el('label', {}, 'Volume when it\'s turned on'), start,
+    el('label', {}, 'Start a story over when its figure was away'), over,
+    el('p', { class: 'muted' }, 'After a shorter break the story carries on where it stopped.'),
+    el('label', {}, 'Turn off by itself when nothing plays'), off,
+    el('label', {}, 'Dim the screen'), dim,
+    el('label', {}, 'Screen brightness'), bright,
+    el('div', { class: 'buttons', style: 'margin-top:18px' },
+      el('button', { class: 'primary', onclick: () => guard(async () => {
+        busy('Saving…');
+        await patiently(() => api('saveSettings', { settings: { maxVolume: +loud.value, startVolume: +start.value,
+          autoOffMinutes: +off.value, dimAfterSeconds: +dim.value, brightness: +bright.value, restartMinutes: +over.value } }));
+        await refresh(); done();
+        if (S.settings.restartMinutes === undefined) throw new Error('Saved, except when a story starts over: that needs the newest Code.gs in Apps Script.');
+        showHome();
+      }) }, 'Save')));
+}
+
+// Box software updates: a .bin file from the firmware project, named like storybox-2.14.bin.
+// Since 2.13 the version is also written inside the file, and that one counts.
 async function uploadFirmware() {
   const f = await pickFile('.bin,application/octet-stream');
   if (!f) return;
-  const m = f.name.match(/(\d+\.\d+(?:\.\d+)?)/);
-  if (!m) throw new Error('The file name should include the version, like storybox-2.2.bin');
-  const v = m[1];
   if (f.size < 200000 || f.size > 3300000) throw new Error('That doesn\'t look like a Story Box update file (wrong size).');
+  const bytes = new Uint8Array(await f.arrayBuffer());
+  if (bytes[0] !== 0xE9) throw new Error('That isn\'t a Story Box update file.');
+  const inside = /STORYBOX-FW:(\d+\.\d+(?:\.\d+)?):/.exec(new TextDecoder('latin1').decode(bytes));
+  const named = /(\d+\.\d+(?:\.\d+)?)/.exec(f.name);
+  if (!inside && !named) throw new Error('The file name should include the version, like storybox-2.12.bin');
+  const v = (inside || named)[1], onBox = S.box && S.box.fw;
+  if (!inside && (newerVersion(v, '2.12') || (onBox && newerVersion(onBox, '2.12'))))
+    throw new Error('This file has no version inside, so the box would refuse it. Please use the original storybox .bin file.');
+  if (onBox && !newerVersion(v, onBox)) throw new Error('This file is version ' + v + ' and the box already has ' + onBox + '. The box only installs newer versions.');
   if (!await confirmBox('Send update v' + v + ' to the box?',
       'The box installs it the next time it checks in with enough battery. If the new version doesn\'t work, ' +
       'the box goes back to the old one by itself.', 'Upload')) return;
   const fileId = await upload(null, 'firmware', f, 'Uploading update', { version: v });
   busy('Saving…', 1);
-  await api('setFirmware', { fileId, version: v });
+  await patiently(() => api('setFirmware', { fileId, version: v }));
   await refresh(); done(); showHome();
 }
 
 // ============================================================ start
 (async function start() {
+  await loadKept();
   if (!LS.get('sbApi') || !LS.get('sbKey')) return showSetup();
-  try { busy('Loading your stories…'); await refresh(); done(); showHome(); }
+  try { busy('Loading your stories…'); await patiently(refresh); done(); showHome(); }
   catch (e) { done(); showSetup('Couldn\'t connect: ' + e.message); }
 })();
 </script>

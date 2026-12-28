@@ -49,7 +49,7 @@ function setup() {
 function doGet(e) {
   const p = (e && e.parameter) || {};
   try {
-    if (p.k !== P.getProperty('BOX_KEY')) return text_('ERR bad key');
+    if (!isBoxKey_(p.k)) return text_('ERR bad key');
     if (p.a === 'manifest') return json_(manifest_(lib_()));
     if (p.a === 'file') return text_(fileChunk_(lib_(), p.id, Number(p.start) || 0, Number(p.len) || 196608));
     return text_('ERR unknown action');
@@ -70,12 +70,15 @@ function doPost(e) {
     if (!req || !req.key) return json_({ error: 'bad key' });  // a key that isn't set up must never match
     if (req.key === P.getProperty('FAMILY_KEY')) return json_(family_(req));
     if (req.key === P.getProperty('STUDIO_KEY')) return json_(studio_(req));
-    if (req.key === P.getProperty('BOX_KEY') && req.action === 'report') return json_(report_(req));
+    if (isBoxKey_(req.key) && req.action === 'report') return json_(report_(req));
     return json_({ error: 'bad key' });
   } catch (err) {
     return json_({ error: err.message });
   }
 }
+
+// MOVE_KEY is the box's next key while it is being moved (see SETUP.md, "Moving the box").
+function isBoxKey_(k) { return !!k && (k === P.getProperty('BOX_KEY') || k === P.getProperty('MOVE_KEY')); }
 
 function json_(o) { return ContentService.createTextOutput(JSON.stringify(o)).setMimeType(ContentService.MimeType.JSON); }
 function text_(s) { return ContentService.createTextOutput(s).setMimeType(ContentService.MimeType.TEXT); }
@@ -207,10 +210,12 @@ function studio_(req) {
 
     case 'addChapter': return change_(function (lib) {
       const s = story_(lib, req.sid);
+      // Sent again because the first answer got lost: nothing left to do.
+      if (s.chapters.some(function (c) { return c.id === req.fileId; })) return { ok: true };
       const size = DriveApp.getFileById(req.fileId).getSize();
       const ch = { id: req.fileId, size: size, secs: Math.round(Number(req.secs) || 0) };
-      const i = Number(req.replace);
-      if (req.replace !== undefined && req.replace !== null && i >= 0 && i < s.chapters.length) {
+      const i = req.replaceId ? s.chapters.findIndex(function (c) { return c.id === req.replaceId; }) : Number(req.replace);
+      if ((req.replaceId || (req.replace !== undefined && req.replace !== null)) && i >= 0 && i < s.chapters.length) {
         trash_(s.chapters[i].id);
         s.chapters[i] = ch;
       } else {
@@ -273,9 +278,24 @@ function studio_(req) {
       return { ok: true };
     });
 
+    // Settings for the box, sent along with the list of stories. startVolume 0 = the same as last time.
+    case 'saveSettings': return change_(function (lib) {
+      const limits = { maxVolume: [40, 255], startVolume: [0, 255], autoOffMinutes: [0, 240], dimAfterSeconds: [0, 3600], brightness: [20, 255],
+        restartMinutes: [0, 10080] };  // a figure away longer than this: its story starts over. 0 = never
+      const set = {};
+      Object.keys(limits).forEach(function (k) {
+        const given = (req.settings || {})[k];
+        const v = given === undefined && k === 'restartMinutes' ? 30 : Math.round(Number(given));
+        if (!(v >= limits[k][0] && v <= limits[k][1])) throw new Error('Setting out of range: ' + k);
+        set[k] = v;
+      });
+      lib.settings = set;
+      return { ok: true };
+    });
+
     case 'getChapter': {
       const s = story_(lib_(), req.sid);
-      const ch = s.chapters[Number(req.index)];
+      const ch = req.id ? s.chapters.filter(function (c) { return c.id === req.id; })[0] : s.chapters[Number(req.index)];
       if (!ch) throw new Error('Chapter not found');
       return { b64: Utilities.base64Encode(DriveApp.getFileById(ch.id).getBlob().getBytes()) };
     }
@@ -338,7 +358,8 @@ function state_() {
     const r = lib.inbox[id];
     return { id: id, who: r.who, title: r.title, secs: r.secs, at: r.at };
   }).sort(function (a, b) { return b.at - a.at; });
-  return { stories: stories, figures: figures, box: lib.box, firmware: lib.firmware || null, inbox: inbox };
+  return { stories: stories, figures: figures, box: lib.box, firmware: lib.firmware || null, inbox: inbox,
+    settings: lib.settings || null };
 }
 
 // Big files go to Drive in pieces ("resumable upload"), so phones on slow connections
@@ -384,16 +405,35 @@ function driveBegin_(name, mime, folderId, description, size) {
   return url;
 }
 
+// Takes one piece and answers {done: false, next: where the next piece starts} or {done: true, fileId}.
+// Safe to repeat: if an answer gets lost on a bad connection, the page just sends the piece again.
 function uploadChunk_(req) {
   if (String(req.url).indexOf('https://www.googleapis.com/upload/drive/v3/') !== 0) throw new Error('Bad upload address');
   const bytes = Utilities.base64Decode(req.b64);
   const start = Number(req.start), total = Number(req.total);
-  const end = start + bytes.length - 1;
-  const r = drivePut_(req.url, 'bytes ' + start + '-' + end + '/' + total, bytes);
+  const r = driveSend_(req.url, start, total, bytes);
+  if (r.fileId) return { done: true, fileId: r.fileId };
+  return { done: false, next: r.next };
+}
+
+// Sends one piece to Drive. Returns {fileId} when the file is complete, else {next}.
+function driveSend_(url, start, total, bytes) {
+  let r = drivePut_(url, 'bytes ' + start + '-' + (start + bytes.length - 1) + '/' + total, bytes);
+  let next = start + bytes.length;
+  if ([200, 201, 308].indexOf(r.getResponseCode()) < 0) {
+    // Drive didn't like that piece, perhaps because it already has it. Ask how far it got.
+    r = drivePut_(url, 'bytes */' + total, '');
+    next = 0;
+  }
   const code = r.getResponseCode();
-  if (code === 308) return { done: false };
-  if (code === 200 || code === 201) return { done: true, fileId: JSON.parse(r.getContentText()).id };
-  throw new Error('Upload failed (' + code + '): ' + r.getContentText().slice(0, 200));
+  if (code === 308) {
+    const h = r.getAllHeaders();
+    const m = /-(\d+)$/.exec(h.Range || h.range || '');
+    if (m) next = Number(m[1]) + 1;
+    return { next: Math.floor(next / CHUNK) * CHUNK };
+  }
+  if (code !== 200 && code !== 201) throw new Error('Upload failed (' + code + ')');
+  return { fileId: JSON.parse(r.getContentText()).id };
 }
 
 function drivePut_(url, range, payload) {
@@ -465,22 +505,9 @@ function familyChunk_(req) {
     const start = Number(req.start);
     const bytes = Utilities.base64Decode(String(req.b64 || ''));
     if (!(start >= 0) || start % CHUNK || bytes.length !== Math.min(CHUNK, t.size - start)) throw new Error('bad request');
-    let r = drivePut_(t.url, 'bytes ' + start + '-' + (start + bytes.length - 1) + '/' + t.size, bytes);
-    let next = start + bytes.length;
-    if ([200, 201, 308].indexOf(r.getResponseCode()) < 0) {
-      // Drive didn't like that piece, perhaps because it already has it. Ask how far it got.
-      r = drivePut_(t.url, 'bytes */' + t.size, '');
-      next = 0;
-    }
-    const code = r.getResponseCode();
-    if (code === 308) {
-      const h = r.getAllHeaders();
-      const m = /-(\d+)$/.exec(h.Range || h.range || '');
-      if (m) next = Number(m[1]) + 1;
-      return { next: Math.floor(next / CHUNK) * CHUNK };
-    }
-    if (code !== 200 && code !== 201) throw new Error('upload failed');
-    t.fileId = JSON.parse(r.getContentText()).id;
+    const r = driveSend_(t.url, start, t.size, bytes);
+    if (!r.fileId) return { next: r.next };
+    t.fileId = r.fileId;
     saveTicket_(ticket, t);
   }
   change_(function (lib) {
@@ -511,6 +538,9 @@ function manifest_(lib) {
   const v = digest.map(function (b) { return ('0' + (b & 0xff).toString(16)).slice(-2); }).join('');
   const out = { v: v, figures: figures };
   if (lib.firmware) out.fw = { v: lib.firmware.v, id: lib.firmware.id, s: lib.firmware.size, md5: lib.firmware.md5 };
+  if (lib.settings) out.set = lib.settings;
+  const server = P.getProperty('MOVE_SERVER'), key = P.getProperty('MOVE_KEY');
+  if (key) out.next = { server: server || '', key: key };  // see SETUP.md, "Moving the box"
   return out;
 }
 
@@ -541,8 +571,9 @@ function report_(req) {
     b.lastSeen = Date.now();
     if (req.battery !== undefined) b.battery = Number(req.battery);
     if (req.fw) b.fw = String(req.fw).slice(0, 20);
-    if (req.sync) b.sync = String(req.sync).slice(0, 200);
+    if (req.sync) b.sync = String(req.sync).slice(0, 300);
     // "Update 2.5 didn't start/work": the box went back and won't install that version again.
+    // ("Update 2.5 was undone" is different: the box tries that one again later.)
     const bad = /Update (\d+(?:\.\d+){1,2}) didn't/.exec(b.sync || '');
     if (bad) b.badFw = bad[1];
     (req.seen || []).slice(0, 50).forEach(function (uid) {
