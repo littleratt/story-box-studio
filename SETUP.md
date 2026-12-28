@@ -24,7 +24,7 @@ The Studio has two parts:
    Click **Deploy** and copy the **Web app URL** (it ends in `/exec`).
 
 Why "Anyone": the box can't sign in to Google. Every request still needs one of the secret keys,
-and the box's key can only *download* story files.
+and the box's key can only *download* story files and hand in messages from the kids.
 
 **Later code changes:** use **Deploy → Manage deployments → ✏️ Edit → Version: New version → Deploy**,
 so the web app URL stays the same.
@@ -47,6 +47,13 @@ Keep the link private: anyone who has it can change your stories.
 **Send a recording link**. The first time, this creates the FAMILY_KEY; there is nothing to set up in Apps Script
 beyond having the current `Code.gs` deployed. Recordings show up in the Studio under **From family**.
 
+## Part 4: messages from the kids
+
+With box software 2.15 and the current `Code.gs`, the kids can record a message on the box (tap the red button under the owl).
+It arrives in the Studio under **From the kids** and in the Drive folder Story Box/messages, usually a minute or two after they
+leave the box alone. An older `Code.gs` can't take messages; the box then keeps them on its SD card until it can.
+**Box settings** in the Studio can turn this off.
+
 ## Moving the box to a new address or key
 
 Box software 2.13 and newer can learn a new web app address or box key over Wi-Fi, so the SD card can stay in the box.
@@ -64,7 +71,7 @@ You only need this if the address has to change (for example a new Google accoun
 ## Keys
 
 - **STUDIO_KEY**: for the Studio page. Lets someone change stories.
-- **BOX_KEY**: goes on the box's SD card. Only lets someone download story files.
+- **BOX_KEY**: goes on the box's SD card. Only lets someone download story files and hand in a message.
 - **FAMILY_KEY**: inside the family recording link. Only lets someone add a recording; it can't see, play or change anything.
   If it leaks, tap **Turn off old links** in the Studio.
 - If BOX_KEY leaks: see "Moving the box" above.
